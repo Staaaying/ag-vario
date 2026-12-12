@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const dns = require('node:dns');
 const fs = require('node:fs');
 const https = require('node:https');
 const os = require('node:os');
@@ -8,6 +9,7 @@ const path = require('node:path');
 
 const rpcClient = require('./rpc-client');
 const sqliteReader = require('./sqlite-reader');
+const remoteCollector = require('./remote-collector');
 const pricing = require('../core/pricing');
 const pricingSync = require('../core/pricing-sync');
 const quota = require('../core/quota');
@@ -27,9 +29,31 @@ const AVATAR_NEG_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_AVATAR_BYTES = 256 * 1024;
 const MAX_CONV_DB_CACHE_ENTRIES = 128;
 
+function lookupPublicHost(hostname, options, callback) {
+  // Validate both families and return these exact answers to the socket. A
+  // separate preflight lookup would allow the address to change before connect.
+  dns.lookup(hostname, { all: true }, (err, addresses) => {
+    if (err) return callback(err);
+    if (addresses.some(({ address }) => isPrivateOrLocalHostname(address))) {
+      return callback(new Error('Private or local hosts are not permitted'));
+    }
+    const matches = options.family ? addresses.filter((a) => a.family === options.family) : addresses;
+    if (!matches.length) return callback(new Error('No address for requested family'));
+    if (options.all) return callback(null, matches);
+    callback(null, matches[0].address, matches[0].family);
+  });
+}
+
 function httpsGetLimited(
   url,
-  { timeoutMs = 6000, maxBytes = MAX_PRICING_DOC_BYTES, redirectsLeft = 3, requireImage = false, getFn = https.get } = {}
+  {
+    timeoutMs = 6000,
+    maxBytes = MAX_PRICING_DOC_BYTES,
+    redirectsLeft = 3,
+    requireImage = false,
+    rejectPrivateHosts = false,
+    getFn = https.get
+  } = {}
 ) {
   return new Promise((resolve, reject) => {
     let parsed;
@@ -43,8 +67,17 @@ function httpsGetLimited(
       reject(new Error('Only HTTPS URLs are permitted'));
       return;
     }
+    if (rejectPrivateHosts && isPrivateOrLocalHostname(parsed.hostname)) {
+      reject(new Error('Private or local hosts are not permitted'));
+      return;
+    }
     let aborted = false;
-    const req = getFn(parsed, { timeout: timeoutMs, headers: { 'User-Agent': 'ag-vario' } }, (res) => {
+    const requestOptions = { timeout: timeoutMs, headers: { 'User-Agent': 'ag-vario' } };
+    if (rejectPrivateHosts) {
+      requestOptions.lookup = lookupPublicHost;
+      requestOptions.agent = false;
+    }
+    const req = getFn(parsed, requestOptions, (res) => {
       if (
         (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 307 || res.statusCode === 308) &&
         res.headers?.location &&
@@ -65,6 +98,7 @@ function httpsGetLimited(
             maxBytes,
             redirectsLeft: redirectsLeft - 1,
             requireImage,
+            rejectPrivateHosts,
             getFn
           })
         );
@@ -113,7 +147,13 @@ function defaultFetchText(url, timeoutMs = 6000, redirectsLeft = 3) {
 }
 
 function defaultFetchImage(url, timeoutMs = 4000, redirectsLeft = 3) {
-  return httpsGetLimited(url, { timeoutMs, maxBytes: MAX_AVATAR_BYTES, redirectsLeft, requireImage: true });
+  return httpsGetLimited(url, {
+    timeoutMs,
+    maxBytes: MAX_AVATAR_BYTES,
+    redirectsLeft,
+    requireImage: true,
+    rejectPrivateHosts: true
+  });
 }
 
 function readCustomAvatar(stateDir) {
@@ -176,6 +216,75 @@ function countCheckpointsFromSteps(steps = []) {
   return count;
 }
 
+/**
+ * Normalizes an IPC backend descriptor. Only an absent backend (legacy callers)
+ * or an explicit `{ kind: 'local' }` maps to local; any other malformed value
+ * fails closed as `invalid` so it can never fall through to local data.
+ */
+function normalizeBackend(backend) {
+  if (backend === undefined || backend === null) {
+    return { kind: 'local', hostId: null, label: null, key: 'local' };
+  }
+  if (typeof backend === 'object' && backend.kind === 'local') {
+    return { kind: 'local', hostId: null, label: null, key: 'local' };
+  }
+  if (
+    typeof backend === 'object' &&
+    backend.kind === 'ssh' &&
+    typeof backend.hostId === 'string' &&
+    backend.hostId.trim()
+  ) {
+    const hostId = backend.hostId.trim();
+    const label = typeof backend.label === 'string' && backend.label.trim() ? backend.label.trim() : hostId;
+    return { kind: 'ssh', hostId, label, key: `ssh:${hostId}` };
+  }
+  return { kind: 'invalid', hostId: null, label: null, key: 'invalid' };
+}
+
+const INVALID_BACKEND_RESULT = Object.freeze({ ok: false, error: 'Unrecognized window backend' });
+
+const PRIVATE_IPV4_RANGES = [
+  [0x00000000, 8],
+  [0x0a000000, 8],
+  [0x64400000, 10],
+  [0x7f000000, 8],
+  [0xa9fe0000, 16],
+  [0xac100000, 12],
+  [0xc0a80000, 16]
+];
+
+function isPrivateOrLocalHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const parts = v4.slice(1).map(Number);
+    if (parts.some((p) => p > 255)) return true;
+    const ip = ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
+    return PRIVATE_IPV4_RANGES.some(([base, bits]) => {
+      const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+      return ((ip & mask) >>> 0) === base;
+    });
+  }
+  if (h.includes(':')) {
+    // Canonicalize expanded IPv6 and scoped link-local answers from DNS.
+    let address;
+    try {
+      address = new URL(`https://[${h.split('%')[0]}]/`).hostname.slice(1, -1);
+    } catch {
+      return true;
+    }
+    if (address === '::' || address === '::1') return true;
+    if (/^f[cd][0-9a-f]{2}:/.test(address)) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(address)) return true;
+    if (address.startsWith('::ffff:')) return true;
+  }
+  return false;
+}
+
 function createCollector(options = {}) {
   const dataDir = options.dataDir || sqliteReader.DEFAULT_DATA_DIR;
   const stateDir = options.stateDir || DEFAULT_STATE_DIR;
@@ -190,14 +299,24 @@ function createCollector(options = {}) {
   const createRpcClientFn = typeof options.createRpcClientFn === 'function'
     ? options.createRpcClientFn
     : rpcClient.createRpcClient;
+  const createRemoteRpcClientFn = typeof options.createRemoteRpcClientFn === 'function'
+    ? options.createRemoteRpcClientFn
+    : rpcClient.createRemoteRpcClient;
+  const getRemoteConnectionFn = typeof options.getRemoteConnectionFn === 'function'
+    ? options.getRemoteConnectionFn
+    : null;
   const fetchUrlFn = typeof options.fetchUrlFn === 'function' ? options.fetchUrlFn : defaultFetchImage;
   const fetchTextFn = typeof options.fetchTextFn === 'function' ? options.fetchTextFn : defaultFetchText;
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : Date.now;
 
   const rpcClientsByOrigin = new Map();
-  const quotaCacheByOrigin = new Map();
-  let latestProfile = null;
-  let cachedClientModelConfigs = [];
+  const remoteClientsByHost = new Map();
+  const remoteHostStores = new Map();
+  const accountEpochs = new Map();
+  const quotaCacheByKey = new Map();
+  const quotaSeqByKey = new Map();
+  const profileByBackend = new Map();
+  const clientModelConfigsByBackend = new Map();
   let usageScanCache = null;
   let summariesCache = null;
   const convDbCache = new Map();
@@ -379,7 +498,37 @@ function createCollector(options = {}) {
     void refreshPricing({ force: false }).catch(() => {});
   }
 
-  function getClient(origin) {
+  function syncAccountEpoch(b, client) {
+    const epoch = remoteCollector.readConnectionEpoch(client);
+    if (accountEpochs.get(b.key) !== epoch) {
+      accountEpochs.set(b.key, epoch);
+      quotaCacheByKey.delete(`${b.key}|remote`);
+      profileByBackend.delete(b.key);
+      clientModelConfigsByBackend.delete(b.key);
+    }
+    return epoch;
+  }
+
+  function getClient(origin, backend = null) {
+    const b = normalizeBackend(backend);
+    if (b.kind === 'invalid') return null;
+    if (b.kind === 'ssh') {
+      if (!remoteClientsByHost.has(b.hostId)) {
+        if (!getRemoteConnectionFn && createRemoteRpcClientFn === rpcClient.createRemoteRpcClient) {
+          return null;
+        }
+        remoteClientsByHost.set(
+          b.hostId,
+          createRemoteRpcClientFn({
+            hostId: b.hostId,
+            getConnection: getRemoteConnectionFn
+          })
+        );
+      }
+      const client = remoteClientsByHost.get(b.hostId);
+      if (client) syncAccountEpoch(b, client);
+      return client;
+    }
     if (!origin) return null;
     const norm = rpcClient.normalizeLoopbackOrigin(origin);
     if (!norm) return null;
@@ -389,9 +538,37 @@ function createCollector(options = {}) {
     return rpcClientsByOrigin.get(norm);
   }
 
-  async function resolveAvatarDataUrl({ profilePictureUrl = null } = {}) {
-    const custom = readCustomAvatar(stateDir);
-    if (custom) return custom;
+  function getRemoteHostStore(backend) {
+    const b = normalizeBackend(backend);
+    if (b.kind !== 'ssh') return null;
+    const client = getClient(null, b);
+    if (!client) return null;
+    if (!remoteHostStores.has(b.hostId)) {
+      remoteHostStores.set(
+        b.hostId,
+        remoteCollector.createRemoteHostStore({
+          hostId: b.hostId,
+          label: b.label,
+          stateDir,
+          client,
+          usageScanThrottleMs,
+          nowFn,
+          resolveContextLimit: (modelInput, contextLimitHint, callLimit = null) =>
+            resolveContextLimit(modelInput, contextLimitHint, callLimit, b)
+        })
+      );
+    }
+    return remoteHostStores.get(b.hostId);
+  }
+
+  async function resolveAvatarDataUrl({ profilePictureUrl = null, backend = null } = {}) {
+    const b = normalizeBackend(backend);
+    if (b.kind === 'invalid') return null;
+    // The local custom avatar is a macOS-side preference for the local account only.
+    if (b.kind === 'local') {
+      const custom = readCustomAvatar(stateDir);
+      if (custom) return custom;
+    }
 
     const cleanUrl = String(profilePictureUrl || '').trim();
     if (
@@ -403,7 +580,8 @@ function createCollector(options = {}) {
     if (!cleanUrl.startsWith('https://')) return null;
 
     const nowMs = nowFn();
-    const hash = crypto.createHash('sha256').update(cleanUrl).digest('hex');
+    const hashInput = b.kind === 'ssh' ? `${b.key}\n${cleanUrl}` : cleanUrl;
+    const hash = crypto.createHash('sha256').update(hashInput).digest('hex');
     const cacheFile = path.join(stateDir, 'avatars', `${hash}.json`);
 
     try {
@@ -433,20 +611,35 @@ function createCollector(options = {}) {
     return null;
   }
 
-  function resolveContextLimit(modelInput, contextLimitHint, callLimit = null) {
+  function resolveContextLimit(modelInput, contextLimitHint, callLimit = null, backend = null) {
     const direct = Number(callLimit);
     if (Number.isFinite(direct) && direct > 0) return direct;
-    const fromConfigs = quota.lookupContextLimit(modelInput, cachedClientModelConfigs);
+    const b = normalizeBackend(backend);
+    const configs = clientModelConfigsByBackend.get(b.key) || [];
+    const fromConfigs = quota.lookupContextLimit(modelInput, configs);
     if (fromConfigs) return fromConfigs;
     const hint = Number(contextLimitHint);
     return Number.isFinite(hint) && hint > 0 ? hint : null;
   }
 
-  async function getQuotaSnapshot({ origin, force = false, currentModel = null } = {}) {
+  async function getQuotaSnapshot({ origin, backend = null, force = false, currentModel = null } = {}) {
     maybeRefreshPricing();
     const nowMs = nowFn();
+    const b = normalizeBackend(backend);
+    if (b.kind === 'invalid') return { ...INVALID_BACKEND_RESULT };
     const normOrigin = rpcClient.normalizeLoopbackOrigin(origin) || '__default__';
-    const existing = quotaCacheByOrigin.get(normOrigin);
+    const cacheKey = b.kind === 'ssh' ? `${b.key}|remote` : `${b.key}|${normOrigin}`;
+    const client = getClient(origin, b);
+    const epoch = accountEpochs.get(b.key);
+    if (!client || epoch === null) {
+      return {
+        ok: false,
+        error: b.kind === 'ssh' ? 'SSH remote connection unavailable' : 'Invalid or unavailable local server origin'
+      };
+    }
+
+    const currentEpoch = () => b.kind !== 'ssh' || syncAccountEpoch(b, client) === epoch;
+    const existing = quotaCacheByKey.get(cacheKey);
 
     if (!force && existing && nowMs - existing.fetchedAtMs < quotaTtlMs) {
       const rebuilt = quota.buildQuotaSnapshot({
@@ -460,16 +653,16 @@ function createCollector(options = {}) {
       return { ok: true, cached: true, data: rebuilt };
     }
 
-    const client = getClient(origin);
-    if (!client) {
-      return { ok: false, error: 'Invalid or unavailable local server origin' };
-    }
+    const reqSeq = (quotaSeqByKey.get(cacheKey) || 0) + 1;
+    quotaSeqByKey.set(cacheKey, reqSeq);
+    const isLatest = () => quotaSeqByKey.get(cacheKey) === reqSeq;
 
     const [summaryRes, statusRes] = await Promise.allSettled([
       client.retrieveUserQuotaSummary(),
       client.getUserStatus()
     ]);
 
+    if (!currentEpoch()) return { ok: false, error: 'SSH remote connection unavailable' };
     const quotaSummaryRes = summaryRes.status === 'fulfilled' ? summaryRes.value : null;
     const userStatusRes = statusRes.status === 'fulfilled' ? statusRes.value : null;
 
@@ -486,20 +679,27 @@ function createCollector(options = {}) {
       currentModel
     });
 
-    if (Array.isArray(snap.clientModelConfigs) && snap.clientModelConfigs.length > 0) {
-      cachedClientModelConfigs = snap.clientModelConfigs;
-    }
-
     let avatarDataUrl = existing?.avatarDataUrl || null;
     try {
       avatarDataUrl = await resolveAvatarDataUrl({
-        profilePictureUrl: snap.profile.profilePictureUrl
+        profilePictureUrl: snap.profile.profilePictureUrl,
+        backend: b
       });
     } catch {}
     snap.profile.avatarDataUrl = avatarDataUrl;
-    latestProfile = snap.profile;
 
-    quotaCacheByOrigin.set(normOrigin, {
+    if (!currentEpoch()) return { ok: false, error: 'SSH remote connection unavailable' };
+    // A slower, older refresh must never overwrite a newer committed snapshot.
+    if (!isLatest()) {
+      return { ok: true, cached: false, stale: true, data: snap };
+    }
+    if (Array.isArray(snap.clientModelConfigs) && snap.clientModelConfigs.length > 0) {
+      clientModelConfigsByBackend.set(b.key, snap.clientModelConfigs);
+    }
+
+    profileByBackend.set(b.key, snap.profile);
+
+    quotaCacheByKey.set(cacheKey, {
       fetchedAtMs: nowMs,
       quotaSummaryRes,
       userStatusRes,
@@ -562,10 +762,19 @@ function createCollector(options = {}) {
     };
   }
 
-  async function getSessionSnapshot({ origin = null, conversationId, contextLimitHint = null } = {}) {
+  async function getSessionSnapshot({ origin = null, backend = null, conversationId, contextLimitHint = null } = {}) {
     maybeRefreshPricing();
     if (!conversationId) {
       return { ok: false, error: 'Missing conversationId' };
+    }
+    const b = normalizeBackend(backend);
+    if (b.kind === 'invalid') return { ...INVALID_BACKEND_RESULT };
+    if (b.kind === 'ssh') {
+      const store = getRemoteHostStore(b);
+      if (!store) {
+        return { ok: false, error: 'SSH remote connection unavailable' };
+      }
+      return store.getSessionSnapshot({ conversationId, contextLimitHint });
     }
     if (!sqliteReader.resolveConversationDbPath(dataDir, conversationId)) {
       return { ok: false, error: 'Invalid conversationId' };
@@ -651,9 +860,18 @@ function createCollector(options = {}) {
     };
   }
 
-  async function getContextBreakdown({ origin = null, conversationId, contextLimitHint = null } = {}) {
+  async function getContextBreakdown({ origin = null, backend = null, conversationId, contextLimitHint = null } = {}) {
     if (!conversationId) {
       return { ok: false, error: 'Missing conversationId' };
+    }
+    const b = normalizeBackend(backend);
+    if (b.kind === 'invalid') return { ...INVALID_BACKEND_RESULT };
+    if (b.kind === 'ssh') {
+      const store = getRemoteHostStore(b);
+      if (!store) {
+        return { ok: false, error: 'SSH remote connection unavailable' };
+      }
+      return store.getContextBreakdown({ conversationId, contextLimitHint });
     }
     const dbPath = sqliteReader.resolveConversationDbPath(dataDir, conversationId);
     if (!dbPath) {
@@ -757,8 +975,38 @@ function createCollector(options = {}) {
     return usageScanInFlight;
   }
 
-  async function getUsageReport({ period = '7D', selectedDateKey = null, force = false } = {}) {
+  async function getUsageReport({ backend = null, period = '7D', selectedDateKey = null, force = false } = {}) {
     maybeRefreshPricing();
+    const b = normalizeBackend(backend);
+    if (b.kind === 'invalid') return { ...INVALID_BACKEND_RESULT };
+    if (b.kind === 'ssh') {
+      const store = getRemoteHostStore(b);
+      if (!store) {
+        return { ok: false, error: 'SSH remote connection unavailable' };
+      }
+      const scope = String(period || '7D').toUpperCase() === 'ALL' ? 'ALL' : '30D';
+      try {
+        const scan = await store.ensureRemoteUsageScan({ scope, force });
+        const { scanned, cacheHits, errors } = scan.stats;
+        if (scanned === 0 && cacheHits === 0 && errors.length > 0) {
+          return { ok: false, error: errors[0].error };
+        }
+        const report = usage.computeUsageReport(scan.sessions, {
+          period,
+          nowMs: nowFn(),
+          selectedDateKey
+        });
+        return {
+          ok: true,
+          data: report,
+          profile: profileByBackend.get(b.key) || null,
+          scanStats: scan.stats
+        };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Remote usage RPC failed' };
+      }
+    }
+
     const scan = await ensureUsageScan(force);
     const report = usage.computeUsageReport(scan.sessions, {
       period,
@@ -768,12 +1016,38 @@ function createCollector(options = {}) {
     return {
       ok: true,
       data: report,
-      profile: latestProfile,
+      profile: profileByBackend.get('local') || null,
       scanStats: scan.stats
     };
   }
 
-  async function getTodayUsageSummary({ force = false } = {}) {
+  async function getTodayUsageSummary({ backend = null, force = false } = {}) {
+    const b = normalizeBackend(backend);
+    if (b.kind === 'invalid') return { ...INVALID_BACKEND_RESULT };
+    if (b.kind === 'ssh') {
+      const store = getRemoteHostStore(b);
+      if (!store) {
+        return { ok: false, error: 'SSH remote connection unavailable' };
+      }
+      try {
+        const scan = await store.ensureRemoteUsageScan({ scope: 'TODAY', force });
+        const { scanned, cacheHits, errors } = scan.stats;
+        if (scanned === 0 && cacheHits === 0 && errors.length > 0) {
+          return { ok: false, error: errors[0].error };
+        }
+        const report = usage.computeUsageReport(scan.sessions, {
+          period: '7D',
+          nowMs: nowFn()
+        });
+        return {
+          ok: true,
+          data: report.today
+        };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Remote usage RPC failed' };
+      }
+    }
+
     const scan = await ensureUsageScan(force);
     const report = usage.computeUsageReport(scan.sessions, {
       period: '7D',

@@ -274,3 +274,123 @@ test('restore: refuses cross-target restore, detects host upgrade, and allows --
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('install & restore: patches dist/remote/sshBridge.js when present and restores losslessly', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-vario-ssh-asar-'));
+  try {
+    const targetAsar = path.join(tmpRoot, 'app.asar');
+    const stateDir = path.join(tmpRoot, 'state');
+
+    const officialFiles = makeOfficialFiles();
+    officialFiles.set(
+      'dist/remote/sshBridge.js',
+      Buffer.from(
+        [
+          '"use strict";',
+          'function registerSshBridgeIpc(backend) {',
+          '    return backend;',
+          '}',
+          'exports.registerSshBridgeIpc = registerSshBridgeIpc;'
+        ].join('\n'),
+        'utf8'
+      )
+    );
+    buildSyntheticAsar(targetAsar, officialFiles);
+    const origSha = asarLib.sha256File(targetAsar);
+
+    const { isCleanOfficialAsar } = require('../scripts/install');
+    assert.equal(isCleanOfficialAsar(targetAsar).clean, true);
+
+    const inst = install({ targetAsar, stateDir });
+    assert.equal(inst.ok, true);
+    assert.ok(inst.modifiedFiles.includes('dist/remote/sshBridge.js'));
+
+    const patchedBridge = asarLib.extractAsarFile(targetAsar, 'dist/remote/sshBridge.js').toString('utf8');
+    assert.ok(patchedBridge.includes('attachRemoteManager(backend)'));
+    assert.equal(isCleanOfficialAsar(targetAsar).clean, false);
+
+    const rest = restore({ targetAsar, stateDir });
+    assert.equal(rest.ok, true);
+    assert.equal(rest.sha256, origSha);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('install: validates every patch before writing the backup, reports a skipped SSH hook, and verifies replaced bytes', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-vario-ssh-order-'));
+  try {
+    const { verifyPackedAgainstSource, collectAgVarioPayload } = require('../scripts/install');
+
+    // 1. Broken utils anchor → install throws and NO backup is written.
+    const brokenTarget = path.join(tmpRoot, 'broken', 'app.asar');
+    const brokenState = path.join(tmpRoot, 'broken-state');
+    const brokenFiles = makeOfficialFiles();
+    brokenFiles.set('dist/utils.js', Buffer.from('"use strict";\nfunction createWindow() {}\n', 'utf8'));
+    buildSyntheticAsar(brokenTarget, brokenFiles);
+    assert.throws(() => install({ targetAsar: brokenTarget, stateDir: brokenState }), /window load anchor/);
+    assert.equal(fs.existsSync(path.join(brokenState, 'backups')), false);
+
+    // 2. sshBridge present but anchor changed → HUD installs, SSH hook explicitly reported as skipped.
+    const targetAsar = path.join(tmpRoot, 'app.asar');
+    const stateDir = path.join(tmpRoot, 'state');
+    const files = makeOfficialFiles();
+    files.set('dist/remote/sshBridge.js', Buffer.from('"use strict";\nfunction registerBridgeV2(api) {}\n', 'utf8'));
+    buildSyntheticAsar(targetAsar, files);
+    const inst = install({ targetAsar, stateDir });
+    assert.equal(inst.ok, true);
+    assert.equal(inst.sshBridge.patched, false);
+    assert.match(inst.sshBridge.reason, /found 0/);
+    assert.ok(!inst.modifiedFiles.includes('dist/remote/sshBridge.js'));
+
+    // 3. Replaced-file verification catches bytes that differ from the expected patch.
+    const { additions } = collectAgVarioPayload(path.resolve(__dirname, '..'), { hostVersion: '2.34.0' });
+    const packed = path.join(tmpRoot, 'packed.asar');
+    const expected = new Map([['dist/utils.js', Buffer.from('expected', 'utf8')]]);
+    asarLib.repackAsarWithOverlay(inst.backupPath, packed, {
+      replacements: new Map([['dist/utils.js', Buffer.from('tampered', 'utf8')]]),
+      additions
+    });
+    assert.throws(
+      () => verifyPackedAgainstSource(inst.backupPath, packed, additions, expected),
+      /Checksum mismatch on replaced file dist\/utils\.js/
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('install: same-version archives are isolated and a failed audit never creates a backup', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-vario-identity-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, 'state');
+  const first = path.join(root, 'A.asar');
+  const second = path.join(root, 'B.asar');
+  buildSyntheticAsar(first, makeOfficialFiles());
+  const a = install({ targetAsar: first, stateDir });
+  fs.copyFileSync(first, second);
+  assert.throws(() => install({ targetAsar: second, stateDir }), /No clean official/);
+
+  const other = makeOfficialFiles();
+  other.set('dist/main.js', Buffer.from('console.log("another build")'));
+  buildSyntheticAsar(second, other);
+  const original = asarLib.sha256File(second);
+  const repack = asarLib.repackAsarWithOverlay;
+  const mock = t.mock.method(asarLib, 'repackAsarWithOverlay', (source, dest, opts) => {
+    const replacements = new Map(opts.replacements);
+    replacements.set('dist/utils.js', Buffer.from('corrupt'));
+    return repack(source, dest, { ...opts, replacements });
+  });
+  assert.throws(() => install({ targetAsar: second, stateDir }), /Size mismatch on replaced file/);
+  mock.mock.restore();
+  assert.deepEqual(fs.readdirSync(path.dirname(a.backupPath)), [path.basename(a.backupPath)]);
+  assert.equal(asarLib.sha256File(second), original);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'installation.json'))).backupPath, a.backupPath);
+
+  const b = install({ targetAsar: second, stateDir });
+  assert.equal(b.originalSha256, original);
+  assert.equal(path.basename(b.backupPath), `app-2.34.0-${original.slice(0, 12)}-original.asar`);
+  assert.notEqual(b.backupPath, a.backupPath);
+  assert.equal(asarLib.sha256File(a.backupPath), a.originalSha256);
+  assert.equal(restore({ targetAsar: second, stateDir }).sha256, original);
+});

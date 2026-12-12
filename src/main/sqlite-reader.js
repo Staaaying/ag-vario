@@ -18,9 +18,18 @@ const {
 const DEFAULT_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const CACHE_VERSION = 1;
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isValidConversationId(conversationId) {
+  return (
+    typeof conversationId === 'string' &&
+    CONVERSATION_ID_RE.test(conversationId) &&
+    !RESERVED_OBJECT_KEYS.has(conversationId)
+  );
+}
 
 function resolveConversationDbPath(dataDir, conversationId) {
-  if (typeof conversationId !== 'string' || !CONVERSATION_ID_RE.test(conversationId)) {
+  if (!isValidConversationId(conversationId)) {
     return null;
   }
   return path.join(dataDir, 'conversations', `${conversationId}.db`);
@@ -348,14 +357,20 @@ function saveCacheAtomic(cachePath, cacheObj) {
   }
 }
 
-async function saveCacheAtomicAsync(cachePath, cacheObj) {
+async function saveCacheAtomicAsync(cachePath, cacheObj, beforeCommit = null) {
   if (!cachePath) return;
   const dir = path.dirname(cachePath);
   await fs.promises.mkdir(dir, { recursive: true });
   const tmpPath = `${cachePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
     await fs.promises.writeFile(tmpPath, JSON.stringify(cacheObj), 'utf8');
-    await fs.promises.rename(tmpPath, cachePath);
+    if (beforeCommit) {
+      // No event-loop gap between validating the SSH generation and publishing the file.
+      beforeCommit();
+      fs.renameSync(tmpPath, cachePath);
+    } else {
+      await fs.promises.rename(tmpPath, cachePath);
+    }
   } catch (err) {
     try {
       await fs.promises.unlink(tmpPath);
@@ -593,6 +608,7 @@ function readConversationContext(dataDir = DEFAULT_DATA_DIR, conversationId, { c
 
 module.exports = {
   DEFAULT_DATA_DIR,
+  isValidConversationId,
   resolveConversationDbPath,
   toSqliteFileUri,
   hasActiveWal,

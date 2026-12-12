@@ -24,9 +24,12 @@ const UTILS_START = '// [AG-VARIO:UTILS:START]';
 const UTILS_END = '// [AG-VARIO:UTILS:END]';
 const PRELOAD_START = '// [AG-VARIO:PRELOAD:START]';
 const PRELOAD_END = '// [AG-VARIO:PRELOAD:END]';
+const SSH_BRIDGE_START = '// [AG-VARIO:SSH-BRIDGE:START]';
+const SSH_BRIDGE_END = '// [AG-VARIO:SSH-BRIDGE:END]';
 
 const HUB_LOAD_RE = /^[ \t]+(?:void\s+)?loadHubWindowUrl\(\s*win\s*,\s*url(?:\s*,[^)\r\n]*)?\);[ \t]*\r?$/gm;
 const LEGACY_LOAD_MARKER = '    void win.loadURL(url);';
+const SSH_BRIDGE_RE = /\bfunction\s+registerSshBridgeIpc\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{/g;
 
 function validateJsSyntax(code, filename) {
   try {
@@ -49,6 +52,10 @@ function isCleanOfficialAsar(asarPath) {
     try {
       preload = asarLib.extractAsarFile(asarPath, 'dist/preload.js').toString('utf8');
     } catch {}
+    let sshBridge = '';
+    try {
+      sshBridge = asarLib.extractAsarFile(asarPath, 'dist/remote/sshBridge.js').toString('utf8');
+    } catch {}
 
     const entries = new Set(asarLib.listAsarFiles(asarPath).map((e) => e.path));
     if (entries.has('dist/meter-main.js') || entries.has('dist/ag-vario/manifest.json')) {
@@ -57,14 +64,16 @@ function isCleanOfficialAsar(asarPath) {
     const dirtyTokens = [
       UTILS_START,
       PRELOAD_START,
+      SSH_BRIDGE_START,
       'installAgVario',
+      'attachRemoteManager',
       'installContextMeter',
       'meter-main',
       'AG-CONTEXT-METER',
       'AG-PROXY'
     ];
     for (const tok of dirtyTokens) {
-      if (utils.includes(tok) || preload.includes(tok)) {
+      if (utils.includes(tok) || preload.includes(tok) || sshBridge.includes(tok)) {
         return { clean: false, version, reason: `contains_marker:${tok}` };
       }
     }
@@ -114,6 +123,70 @@ function patchPreloadSource(cleanPreload) {
   const patched = `${cleanPreload}${snippet}`;
   if (!validateJsSyntax(patched, 'dist/preload.js')) {
     throw new Error('Patched dist/preload.js failed JS syntax validation');
+  }
+  return patched;
+}
+
+// Mask non-code spans without changing UTF-16 offsets used to patch the original.
+function maskCommentsAndStrings(source) {
+  const code = source.split('');
+  let state = null;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (!state) {
+      if (c === '/' && (next === '/' || next === '*')) {
+        state = c + next;
+        code[i++] = ' ';
+      } else if (c === '"' || c === "'" || c === '`') {
+        state = c;
+      } else {
+        continue;
+      }
+    } else if (state === '//') {
+      if (/[\r\n\u2028\u2029]/.test(c)) state = null;
+    } else if (state === '/*') {
+      if (c === '*' && next === '/') {
+        code[i++] = ' ';
+        state = null;
+      }
+    } else if (c === '\\' && next) {
+      code[i++] = ' ';
+    } else if (c === state) {
+      state = null;
+    }
+    code[i] = ' ';
+  }
+  return code.join('');
+}
+
+function patchSshBridgeSource(cleanSshBridge) {
+  const code = maskCommentsAndStrings(cleanSshBridge);
+  const matches = [];
+  SSH_BRIDGE_RE.lastIndex = 0;
+  let m;
+  while ((m = SSH_BRIDGE_RE.exec(code)) !== null) {
+    matches.push({ index: m.index, length: m[0].length, param: m[1] });
+  }
+  if (matches.length !== 1) {
+    throw new Error(
+      `Expected exactly 1 registerSshBridgeIpc anchor in dist/remote/sshBridge.js, found ${matches.length}`
+    );
+  }
+  const anchor = matches[0];
+  const insertPos = anchor.index + anchor.length;
+  // Always terminate with a newline so the END marker comment can never swallow
+  // host code that shares a line with the function's opening brace.
+  const snippet = [
+    '',
+    SSH_BRIDGE_START,
+    `    try { require("../ag-vario/main/inject-main").attachRemoteManager(${anchor.param}); } catch (_agvErr) {}`,
+    SSH_BRIDGE_END,
+    ''
+  ].join('\n');
+  const patched = cleanSshBridge.slice(0, insertPos) + snippet + cleanSshBridge.slice(insertPos);
+  if (!validateJsSyntax(patched, 'dist/remote/sshBridge.js')) {
+    throw new Error('Patched dist/remote/sshBridge.js failed JS syntax validation');
   }
   return patched;
 }
@@ -180,7 +253,11 @@ function resolveCleanSourceAsar({
   if (fs.existsSync(manifestPath)) {
     try {
       const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      if (verifyCandidate(prev?.backupPath, prev?.originalSha256, false)) {
+      if (
+        prev?.targetAsar && path.resolve(prev.targetAsar) === path.resolve(targetAsar) &&
+        prev.originalSha256 && prev.patchedSha256 === asarLib.sha256File(targetAsar) &&
+        verifyCandidate(prev.backupPath, prev.originalSha256)
+      ) {
         return prev.backupPath;
       }
     } catch {}
@@ -195,13 +272,19 @@ function resolveCleanSourceAsar({
   );
 }
 
-function verifyPackedAgainstSource(sourceAsar, packedAsar, additions) {
+function verifyPackedAgainstSource(
+  sourceAsar,
+  packedAsar,
+  additions,
+  replacements = ['dist/utils.js', 'dist/preload.js']
+) {
   const srcParsed = asarLib.readAsarHeader(sourceAsar);
   const dstParsed = asarLib.readAsarHeader(packedAsar);
   const srcFiles = asarLib.collectAsarEntries(srcParsed.header);
   const dstList = asarLib.collectAsarEntries(dstParsed.header);
   const dstMap = new Map(dstList.map((e) => [e.path, e]));
-  const replaced = new Set(['dist/utils.js', 'dist/preload.js']);
+  const expectedReplacements = replacements instanceof Map ? replacements : null;
+  const replaced = new Set(expectedReplacements ? expectedReplacements.keys() : replacements);
 
   if (dstMap.has('dist/meter-main.js')) {
     throw new Error('Unexpected leftover dist/meter-main.js in packed ASAR');
@@ -236,6 +319,18 @@ function verifyPackedAgainstSource(sourceAsar, packedAsar, additions) {
         throw new Error(`Checksum mismatch on added file ${rel}`);
       }
     }
+
+    if (expectedReplacements) {
+      for (const [rel, buf] of expectedReplacements.entries()) {
+        const d = dstMap.get(rel);
+        if (!d) throw new Error(`Missing replaced file in packed ASAR: ${rel}`);
+        if (d.size !== buf.length) throw new Error(`Size mismatch on replaced file ${rel}`);
+        const dHash = asarLib.sha256FdSlice(dstFd, dstParsed.baseOffset + d.offset, d.size, chunkBuf);
+        if (dHash !== asarLib.sha256Buffer(buf)) {
+          throw new Error(`Checksum mismatch on replaced file ${rel}`);
+        }
+      }
+    }
   } finally {
     if (srcFd !== null) {
       try { fs.closeSync(srcFd); } catch {}
@@ -267,21 +362,16 @@ function install(options = {}) {
     cleanSourcePath: options.cleanSourcePath || null
   });
 
-  // Ensure independent verified backup under ag-vario's own stateDir
-  const backupDir = path.join(stateDir, 'backups');
-  fs.mkdirSync(backupDir, { recursive: true });
-  const backupPath = path.join(backupDir, `app-${hostVersion}-original.asar`);
   const sourceSha256 = asarLib.sha256File(sourceAsar);
   const { headerSha256: originalHeaderSha256 } = asarLib.readAsarHeader(sourceAsar);
 
-  if (!fs.existsSync(backupPath) || asarLib.sha256File(backupPath) !== sourceSha256) {
-    asarLib.atomicReplaceFile(sourceAsar, backupPath, sourceSha256);
-  }
-
-  const cleanUtils = asarLib.extractAsarFile(backupPath, 'dist/utils.js').toString('utf8');
+  // Build and validate every patch from the verified clean source BEFORE touching
+  // the backup, so a failing anchor can never leave a backup that disagrees with
+  // an existing installation manifest.
+  const cleanUtils = asarLib.extractAsarFile(sourceAsar, 'dist/utils.js').toString('utf8');
   let cleanPreload = '';
   try {
-    cleanPreload = asarLib.extractAsarFile(backupPath, 'dist/preload.js').toString('utf8');
+    cleanPreload = asarLib.extractAsarFile(sourceAsar, 'dist/preload.js').toString('utf8');
   } catch {
     cleanPreload = '';
   }
@@ -293,15 +383,43 @@ function install(options = {}) {
     ['dist/preload.js', Buffer.from(patchedPreload, 'utf8')]
   ]);
 
+  let cleanSshBridge = null;
+  try {
+    cleanSshBridge = asarLib.extractAsarFile(sourceAsar, 'dist/remote/sshBridge.js').toString('utf8');
+  } catch {
+    cleanSshBridge = null;
+  }
+  let sshBridge;
+  if (cleanSshBridge === null) {
+    sshBridge = { patched: false, reason: 'not_present' };
+  } else {
+    try {
+      replacements.set('dist/remote/sshBridge.js', Buffer.from(patchSshBridgeSource(cleanSshBridge), 'utf8'));
+      sshBridge = { patched: true, reason: 'ok' };
+    } catch (err) {
+      // The local HUD still installs; SSH windows then fail closed (no remote data).
+      sshBridge = { patched: false, reason: err?.message || 'anchor_mismatch' };
+    }
+  }
+
+  fs.mkdirSync(stateDir, { recursive: true });
+  const backupDir = path.join(stateDir, 'backups');
+  const backupPath = path.join(backupDir, `app-${hostVersion}-${sourceSha256.slice(0, 12)}-original.asar`);
+  const modifiedFiles = Array.from(replacements.keys());
   const { additions, version } = collectAgVarioPayload(projectRoot, { hostVersion });
   const stagingAsar = path.join(stateDir, `staging-${process.pid}-${Date.now()}.asar`);
   const manifestTmp = path.join(stateDir, `installation.tmp-${process.pid}.json`);
 
   try {
-    const packRes = asarLib.repackAsarWithOverlay(backupPath, stagingAsar, { replacements, additions });
-    const originalFilesVerified = verifyPackedAgainstSource(backupPath, stagingAsar, additions);
-    const finalSha256 = asarLib.atomicReplaceFile(stagingAsar, targetAsar, packRes.fileSha256);
-
+    const packRes = asarLib.repackAsarWithOverlay(sourceAsar, stagingAsar, { replacements, additions });
+    const originalFilesVerified = verifyPackedAgainstSource(sourceAsar, stagingAsar, additions, replacements);
+    // Only a fully audited overlay may create a recovery copy. Never replace an existing one.
+    fs.mkdirSync(backupDir, { recursive: true });
+    if (!fs.existsSync(backupPath)) {
+      asarLib.atomicReplaceFile(sourceAsar, backupPath, sourceSha256);
+    } else if (asarLib.sha256File(backupPath) !== sourceSha256) {
+      throw new Error('Existing backup checksum mismatch');
+    }
     const manifest = {
       name: 'ag-vario',
       version,
@@ -310,16 +428,20 @@ function install(options = {}) {
       backupPath,
       originalSha256: sourceSha256,
       originalHeaderSha256,
-      patchedSha256: finalSha256,
+      patchedSha256: packRes.fileSha256,
       patchedHeaderSha256: packRes.headerSha256,
       originalFilesVerified,
-      modifiedFiles: ['dist/utils.js', 'dist/preload.js'],
+      modifiedFiles,
+      sshBridge,
       addedFiles: Array.from(additions.keys()),
       installedAt: new Date().toISOString()
     };
 
     const manifestPath = path.join(stateDir, 'installation.json');
+    // Stage manifest on the same filesystem before swapping targetAsar so disk-full
+    // during manifest serialization cannot leave targetAsar modified without a manifest.
     fs.writeFileSync(manifestTmp, JSON.stringify(manifest, null, 2), 'utf8');
+    asarLib.atomicReplaceFile(stagingAsar, targetAsar, packRes.fileSha256);
     fs.renameSync(manifestTmp, manifestPath);
 
     return { ok: true, ...manifest };
@@ -355,12 +477,16 @@ if (require.main === module) {
           originalSha256: res.originalSha256,
           patchedSha256: res.patchedSha256,
           originalFilesVerified: res.originalFilesVerified,
-          addedFilesCount: res.addedFiles.length
+          addedFilesCount: res.addedFiles.length,
+          sshBridge: res.sshBridge
         },
         null,
         2
       )
     );
+    if (res.sshBridge && !res.sshBridge.patched && res.sshBridge.reason !== 'not_present') {
+      console.warn(`[ag-vario install] SSH remote support disabled: ${res.sshBridge.reason}`);
+    }
   } catch (err) {
     console.error(`[ag-vario install] ${err.message}`);
     process.exit(1);
@@ -374,10 +500,13 @@ module.exports = {
   UTILS_END,
   PRELOAD_START,
   PRELOAD_END,
+  SSH_BRIDGE_START,
+  SSH_BRIDGE_END,
   isCleanOfficialAsar,
   findWindowLoadAnchor,
   patchUtilsSource,
   patchPreloadSource,
+  patchSshBridgeSource,
   collectAgVarioPayload,
   resolveCleanSourceAsar,
   verifyPackedAgainstSource,

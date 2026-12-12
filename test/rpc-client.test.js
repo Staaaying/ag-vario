@@ -88,3 +88,49 @@ test('rpc-client: createRpcClient sends Connect headers and retries once on 401/
 
   assert.throws(() => rpcClient.createRpcClient('https://evil.com:443'), /Invalid loopback origin/);
 });
+
+test('rpc-client: createRemoteRpcClient forwards RPCs through SshConnection.callRemoteLs', async () => {
+  const seen = [];
+  let connected = true;
+  const fakeConn = {
+    async callRemoteLs(method, body, opts) {
+      seen.push({ method, body, opts });
+      if (method === 'GetUserStatus') {
+        return { status: 200, body: { userStatus: { name: 'RemotePilot' } } };
+      }
+      if (method === 'SearchConversations') {
+        return { status: 200, body: { results: [{ cascadeId: 'r-1', title: 'Remote Chat' }] } };
+      }
+      if (method === 'GetAllCascadeTrajectories') {
+        return { status: 503, body: { message: 'busy' } };
+      }
+      return { status: 200, body: { ok: true } };
+    }
+  };
+
+  const client = rpcClient.createRemoteRpcClient({
+    hostId: 'my-linux',
+    timeoutMs: 9000,
+    getConnection: (id) => (connected && id === 'my-linux' ? fakeConn : null)
+  });
+
+  const status = await client.getUserStatus();
+  assert.equal(status.userStatus.name, 'RemotePilot');
+
+  const search = await client.searchConversations({ query: '', limit: 250 });
+  assert.equal(search.results[0].cascadeId, 'r-1');
+  assert.deepEqual(seen[1].body, { query: '', limit: 250 });
+  assert.equal(seen[1].opts.timeoutMs, 9000);
+
+  await client.getCascadeTrajectorySteps('r-1', 10);
+  await client.getCascadeTrajectory('r-1');
+  assert.deepEqual(seen[2].body, { cascadeId: 'r-1', stepOffset: 10, trajectoryVerbosity: 2 });
+  assert.deepEqual(seen[3].body, { cascadeId: 'r-1', trajectoryVerbosity: 2 });
+
+  await assert.rejects(() => client.getAllCascadeTrajectories(), /HTTP 503/);
+
+  connected = false;
+  await assert.rejects(() => client.retrieveUserQuotaSummary(), /SSH remote connection unavailable/);
+
+  assert.throws(() => rpcClient.createRemoteRpcClient({ hostId: '', getConnection: () => null }), /Invalid SSH hostId/);
+});

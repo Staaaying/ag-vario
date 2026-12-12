@@ -217,6 +217,30 @@ async function resolveCsrfToken(rawOrigin, options = {}) {
   return null;
 }
 
+const TRAJECTORY_VERBOSITY_PROD_UI = 2;
+
+function wrapRpcMethods(call, meta = {}) {
+  return {
+    ...meta,
+    call,
+    getUserStatus: () => call('GetUserStatus', {}),
+    retrieveUserQuotaSummary: () => call('RetrieveUserQuotaSummary', {}),
+    getAllCascadeTrajectories: () => call('GetAllCascadeTrajectories', {}),
+    searchConversations: ({ query = '', limit = 1000 } = {}) =>
+      call('SearchConversations', { query, limit }),
+    getCascadeTrajectory: (cascadeId, { trajectoryVerbosity = TRAJECTORY_VERBOSITY_PROD_UI } = {}) =>
+      call('GetCascadeTrajectory', { cascadeId, trajectoryVerbosity }),
+    getCascadeTrajectorySteps: (cascadeId, stepOffset = 0, { trajectoryVerbosity = TRAJECTORY_VERBOSITY_PROD_UI } = {}) =>
+      call('GetCascadeTrajectorySteps', { cascadeId, stepOffset, trajectoryVerbosity }),
+    getCascadeTrajectoryGeneratorMetadata: (cascadeId, { offset = 0, includeMessages = false } = {}) =>
+      call('GetCascadeTrajectoryGeneratorMetadata', {
+        cascadeId,
+        generatorMetadataOffset: offset,
+        includeMessages
+      })
+  };
+}
+
 function createRpcClient(rawOrigin, options = {}) {
   const origin = normalizeLoopbackOrigin(rawOrigin);
   if (!origin) {
@@ -276,29 +300,69 @@ function createRpcClient(rawOrigin, options = {}) {
     }
   }
 
-  return {
-    origin,
-    call,
-    getUserStatus: () => call('GetUserStatus', {}),
-    retrieveUserQuotaSummary: () => call('RetrieveUserQuotaSummary', {}),
-    getCascadeTrajectory: (cascadeId) =>
-      call('GetCascadeTrajectory', { cascadeId, trajectoryVerbosity: 3 }),
-    getCascadeTrajectorySteps: (cascadeId, stepOffset = 0) =>
-      call('GetCascadeTrajectorySteps', { cascadeId, stepOffset, trajectoryVerbosity: 3 }),
-    getCascadeTrajectoryGeneratorMetadata: (cascadeId, { offset = 0, includeMessages = false } = {}) =>
-      call('GetCascadeTrajectoryGeneratorMetadata', {
-        cascadeId,
-        generatorMetadataOffset: offset,
-        includeMessages
-      })
-  };
+  return wrapRpcMethods(call, { origin, kind: 'local' });
+}
+
+const remoteConnectionIds = new WeakMap();
+let nextRemoteConnectionId = 1;
+
+function createRemoteRpcClient({ hostId, getConnection, timeoutMs = 15000 } = {}) {
+  const cleanHostId = typeof hostId === 'string' ? hostId.trim() : '';
+  if (!cleanHostId) {
+    throw new Error('Invalid SSH hostId');
+  }
+  if (typeof getConnection !== 'function') {
+    throw new Error('Missing SSH getConnection resolver');
+  }
+  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : 15000;
+
+  /**
+   * Stable identity of the host's current SshConnection, or null while
+   * disconnected. Changes whenever Antigravity reconnects with a new instance.
+   */
+  function getConnectionEpoch() {
+    const conn = getConnection(cleanHostId);
+    if (!conn || typeof conn !== 'object') return null;
+    let id = remoteConnectionIds.get(conn);
+    if (!id) {
+      id = nextRemoteConnectionId++;
+      remoteConnectionIds.set(conn, id);
+    }
+    return id;
+  }
+
+  async function call(method, body = {}) {
+    const conn = getConnection(cleanHostId);
+    if (!conn || typeof conn.callRemoteLs !== 'function') {
+      throw new Error(`SSH remote connection unavailable for host ${cleanHostId}`);
+    }
+    const res = await conn.callRemoteLs(method, body || {}, { timeoutMs: effectiveTimeoutMs });
+    const status = Number(res?.status) || 0;
+    if (status !== 200) {
+      const detail =
+        res?.body && typeof res.body === 'object'
+          ? JSON.stringify(res.body).slice(0, 200)
+          : String(res?.body || '').slice(0, 200);
+      const err = new Error(`HTTP ${status}: ${detail}`);
+      err.statusCode = status;
+      throw err;
+    }
+    if (!res.body || typeof res.body !== 'object' || Array.isArray(res.body)) {
+      throw new Error(`Invalid JSON from ${method}`);
+    }
+    return res.body;
+  }
+
+  return { ...wrapRpcMethods(call, { hostId: cleanHostId, kind: 'ssh' }), getConnectionEpoch };
 }
 
 module.exports = {
+  TRAJECTORY_VERBOSITY_PROD_UI,
   normalizeLoopbackOrigin,
   isPidAlive,
   discoverLiveDaemonHubs,
   loadHostAuthBootstrap,
   resolveCsrfToken,
-  createRpcClient
+  createRpcClient,
+  createRemoteRpcClient
 };

@@ -38,9 +38,102 @@ const injectionTimers = new WeakMap();
 const probeTimers = new WeakMap();
 const inFlightByWc = new WeakMap();
 
+let attachedRemoteManager = null;
+function attachRemoteManager(manager) {
+  if (manager && typeof manager === 'object') {
+    attachedRemoteManager = manager;
+    return true;
+  }
+  return false;
+}
+
+function getRemoteManager() {
+  return attachedRemoteManager;
+}
+
+function getRemoteConnection(hostId, options = {}) {
+  const cleanHostId = typeof hostId === 'string' ? hostId.trim() : '';
+  if (!cleanHostId) return null;
+  const manager = options.remoteManager || attachedRemoteManager;
+  if (!manager || !manager.hosts || typeof manager.hosts.get !== 'function') return null;
+  try {
+    const entry = manager.hosts.get(cleanHostId);
+    if (!entry || entry.disposed) return null;
+    const conn = entry.connection;
+    if (conn && typeof conn.callRemoteLs === 'function') return conn;
+  } catch {}
+  return null;
+}
+
+const LEGACY_HOST = Symbol('legacy host');
+
+function loadHostWindowBackends(options) {
+  if (options.windowBackends !== undefined) return options.windowBackends;
+  for (const id of ['../../remote/windowBackends', './remote/windowBackends']) {
+    try {
+      return require(id);
+    } catch (err) {
+      // A missing dependency inside windowBackends is a broken module, not a legacy host.
+      if (err.code !== 'MODULE_NOT_FOUND' || !err.message.startsWith(`Cannot find module '${id}'`)) throw err;
+    }
+  }
+  if (!attachedRemoteManager && !options.remoteManager) return LEGACY_HOST;
+  return null;
+}
+
+function loadElectronDefaultSession(options) {
+  if (options.defaultSession !== undefined) return options.defaultSession;
+  try {
+    return require('electron')?.session?.defaultSession;
+  } catch (err) {
+    if (err.code !== 'MODULE_NOT_FOUND') throw err;
+    return null;
+  }
+}
+
+/**
+ * Resolves which backend a sender window belongs to. Fails closed: a sender is
+ * treated as local only with a negative SSH lookup (or a confirmed legacy
+ * host) and Electron's default session (SSH windows always use their own
+ * partition). Any ambiguity returns `{ kind: 'unknown' }` so no local SQLite or
+ * local profile data is ever served to a remote window.
+ */
+function resolveSenderBackend(event, options = {}) {
+  const sender = event?.sender;
+  if (!sender) return { kind: 'unknown' };
+  try {
+    const wb = loadHostWindowBackends(options);
+    if (wb !== LEGACY_HOST) {
+      if (typeof wb?.remoteBackendOf !== 'function') return { kind: 'unknown' };
+      const info = wb.remoteBackendOf(sender);
+      if (info != null) {
+        if (typeof info !== 'object' || Array.isArray(info) || info.kind !== 'ssh' ||
+            typeof info.hostId !== 'string' || !info.hostId.trim()) {
+          return { kind: 'unknown' };
+        }
+        const hostId = info.hostId.trim();
+        const label = typeof info.label === 'string' && info.label.trim() ? info.label.trim() : hostId;
+        return { kind: 'ssh', hostId, label };
+      }
+    }
+    const defaultSession = loadElectronDefaultSession(options) ?? null;
+    if ((options.requireSession || process.versions?.electron) && !defaultSession) {
+      return { kind: 'unknown' };
+    }
+    if ((sender?.session ?? null) === defaultSession) return { kind: 'local' };
+  } catch {
+    // Neither a failed module load nor a throwing session getter establishes locality.
+  }
+  return { kind: 'unknown' };
+}
+
 let defaultCollector = null;
 function getDefaultCollector() {
-  if (!defaultCollector) defaultCollector = createCollector();
+  if (!defaultCollector) {
+    defaultCollector = createCollector({
+      getRemoteConnectionFn: (hostId) => getRemoteConnection(hostId)
+    });
+  }
   return defaultCollector;
 }
 
@@ -144,20 +237,29 @@ function registerIpcHandlers(options = {}) {
     if (!url) {
       return { ok: false, error: 'Unauthorized sender' };
     }
+    const backend = resolveSenderBackend(event, options);
+    if (backend.kind !== 'local' && backend.kind !== 'ssh') {
+      return { ok: false, error: 'Unrecognized window backend' };
+    }
     try {
-      return await handler({ origin: url.origin, payload: payload && typeof payload === 'object' ? payload : {} });
+      return await handler({
+        origin: url.origin,
+        backend,
+        payload: payload && typeof payload === 'object' ? payload : {}
+      });
     } catch (err) {
       return { ok: false, error: err?.message || String(err) };
     }
   };
 
-  ipcMain.handle('ag-vario:ping', guardAndRun(async ({ origin }) => ({ ok: true, origin })));
+  ipcMain.handle('ag-vario:ping', guardAndRun(async ({ origin, backend }) => ({ ok: true, origin, backend })));
 
   ipcMain.handle(
     'ag-vario:get-session',
-    guardAndRun(async ({ origin, payload }) =>
+    guardAndRun(async ({ origin, backend, payload }) =>
       collector.getSessionSnapshot({
         origin,
+        backend,
         conversationId: payload.conversationId || '',
         contextLimitHint: payload.contextLimitHint ?? null
       })
@@ -166,9 +268,10 @@ function registerIpcHandlers(options = {}) {
 
   ipcMain.handle(
     'ag-vario:get-context',
-    guardAndRun(async ({ origin, payload }) =>
+    guardAndRun(async ({ origin, backend, payload }) =>
       collector.getContextBreakdown({
         origin,
+        backend,
         conversationId: payload.conversationId || '',
         contextLimitHint: payload.contextLimitHint ?? null
       })
@@ -177,9 +280,10 @@ function registerIpcHandlers(options = {}) {
 
   ipcMain.handle(
     'ag-vario:get-quota',
-    guardAndRun(async ({ origin, payload }) =>
+    guardAndRun(async ({ origin, backend, payload }) =>
       collector.getQuotaSnapshot({
         origin,
+        backend,
         force: payload.force === true,
         currentModel: payload.currentModel || null
       })
@@ -188,8 +292,9 @@ function registerIpcHandlers(options = {}) {
 
   ipcMain.handle(
     'ag-vario:get-usage',
-    guardAndRun(async ({ payload }) =>
+    guardAndRun(async ({ backend, payload }) =>
       collector.getUsageReport({
+        backend,
         period: payload.period || '7D',
         selectedDateKey: payload.selectedDateKey || null,
         force: payload.force === true
@@ -199,7 +304,7 @@ function registerIpcHandlers(options = {}) {
 
   ipcMain.handle(
     'ag-vario:get-today',
-    guardAndRun(async () => collector.getTodayUsageSummary())
+    guardAndRun(async ({ backend }) => collector.getTodayUsageSummary({ backend }))
   );
 
   return true;
@@ -323,6 +428,10 @@ function installAgVario(win, options = {}) {
 module.exports = {
   PRELOAD_BRIDGE_SNIPPET,
   RENDERER_FILES,
+  attachRemoteManager,
+  getRemoteManager,
+  getRemoteConnection,
+  resolveSenderBackend,
   isLocalMainFrameSender,
   getWindowWebContents,
   buildRendererBundle,

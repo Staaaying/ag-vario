@@ -682,3 +682,56 @@ test('collector: resolveAvatarDataUrl never falls back to Gravatar', async () =>
     fs.rmSync(rootTmp, { recursive: true, force: true });
   }
 });
+
+test('avatars: socket lookup rejects mixed public/private DNS answers on the initial host and redirects', async (t) => {
+  const dns = require('node:dns');
+  const publicAddress = { address: '93.184.216.34', family: 4 };
+  let privateAddress;
+  t.mock.method(dns, 'lookup', (host, options, callback) => {
+    assert.equal(options.all, true);
+    const addresses = host === 'cdn.example' ? [publicAddress] : [publicAddress, privateAddress];
+    queueMicrotask(() => callback(null, addresses));
+  });
+  const connected = [];
+  function getFn(url, options, cb) {
+    const req = new EventEmitter();
+    req.setTimeout = () => {};
+    options.lookup(url.hostname, { all: url.hostname === 'cdn.example' }, (err, addresses) => {
+      if (err) return req.emit('error', err);
+      connected.push(url.hostname);
+      assert.deepEqual(addresses, [publicAddress]);
+      cb({ statusCode: 302, headers: { location: 'https://mixed.example/avatar' } });
+    });
+    return req;
+  }
+  for (const address of ['127.0.0.1', '192.168.1.2', '0:0:0:0:0:0:0:1', 'fc00::1', 'fe80::3']) {
+    privateAddress = { address, family: address.includes(':') ? 6 : 4 };
+    for (const host of ['mixed.example', 'cdn.example']) {
+      await assert.rejects(httpsGetLimited(`https://${host}/a`, { getFn, rejectPrivateHosts: true }), /Private or local/);
+    }
+  }
+  assert.deepEqual(connected, Array(5).fill('cdn.example'));
+});
+
+test('local session: missing SQLite falls back to the production UI trajectory verbosity', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-vario-verbosity-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const origin = 'https://127.0.0.1:45300';
+  const bodies = [];
+  const col = createCollector({
+    stateDir: root, dataDir: root, pricingSyncEnabled: false,
+    createRpcClientFn: () => require('../src/main/rpc-client').createRpcClient(origin, {
+      authBootstrap: { getActiveLsBaseUrl: () => origin, getActiveLsCsrfToken: () => 'test' },
+      transport: async ({ url, body }) => {
+        if (url.endsWith('/GetCascadeTrajectory')) {
+          bodies.push(JSON.parse(body));
+          return { statusCode: 200, text: JSON.stringify({ trajectory: { steps: [{ type: 14 }] } }) };
+        }
+        return { statusCode: 200, text: '{}' };
+      }
+    })
+  });
+  const result = await col.getSessionSnapshot({ origin, conversationId: 'local' });
+  assert.deepEqual(bodies, [{ cascadeId: 'local', trajectoryVerbosity: 2 }]);
+  assert.equal(result.data.main.turns, 1);
+});
