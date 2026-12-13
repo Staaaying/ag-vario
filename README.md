@@ -3,12 +3,12 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#quick-start)
-[![Antigravity](https://img.shields.io/badge/Antigravity-v2.35.1-7db8e8.svg)](#quick-start)
+[![Antigravity](https://img.shields.io/badge/Antigravity-v2.39.0-7db8e8.svg)](#quick-start)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13.0-68c28c.svg)](#quick-start)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-blue.svg)](#highlights)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A lightweight, read-only observability plugin for **Antigravity Desktop on macOS**.
+A lightweight, read-only observability plugin for **Antigravity Desktop on macOS** (local and SSH remote windows).
 
 Named after a glider's *Variometer* — an instrument that shows altitude changes at a glance — `ag-vario` surfaces key runtime metrics in Antigravity with minimal performance and visual overhead.
 
@@ -40,6 +40,7 @@ Named after a glider's *Variometer* — an instrument that shows altitude change
 - **Native look & feel**: Frosted-glass styling that adapts automatically to Antigravity's Dark and Light themes, with zero background rendering when panels are closed.
 - **Strictly read-only**: Processes all session, context, and usage data locally without uploading conversations or telemetry; never modifies prompts, model settings, or host traffic.
 - **Zero third-party dependencies**: Built solely on Node.js built-ins — no `npm install` needed — with bundled install and lossless restore scripts.
+- **SSH remote windows**: Works out of the box in Antigravity SSH windows by reusing the host's native SOCKS5 tunnel with strict per-host isolation — no extra SSH connections or remote server installs.
 
 ---
 
@@ -60,7 +61,7 @@ Shown in the bottom toolbar of every visible chat pane (supports 2 / 3 / 4 split
 
 ## Quick Start
 
-**Requirements**: macOS · Antigravity 2.0 Desktop (tested on `v2.35.1`) · Node.js `>= 22.13.0` (zero dependencies, no `npm install` needed)
+**Requirements**: macOS · Antigravity 2.0 Desktop (verified on `v2.35.1` local, `v2.39.0` local + SSH) · Node.js `>= 22.13.0` (zero dependencies, no `npm install` needed)
 
 ### Install
 
@@ -97,6 +98,7 @@ Paste this into Antigravity:
 ## Notes
 
 - **Privacy & network**: All session, context, and usage analytics run locally with no conversation or telemetry upload. The only outbound read-only HTTPS requests are daily syncs of the official Google (`ai.google.dev`) and Anthropic (`platform.claude.com`) public pricing pages (falling back to built-in rates offline) and fetching/caching the host-provided `profilePictureUrl` avatar (falling back to initials).
+- **SSH remote windows**: SSH windows reuse Antigravity's existing remote tunnel to query the remote Language Server read-only, isolating profiles, quotas, sessions, and incremental caches per host (never mixing remote and local macOS data). Nothing needs to be installed on the remote server.
 - **Cost & estimates**: Costs are estimated from public API rates (USD), priced per session using the first model called; the 5-category context breakdown is an estimate based on content size.
 - **MCP category**: `MCP Tools` classification is implemented against the client's data schema, but has not yet been verified against a live MCP server.
 - **Code signing & restore**: Installing patches `app.asar` and invalidates Antigravity's original app code signature; `npm run hud:restore` restores the original `app.asar` byte-for-byte and reinstates the official signature.
@@ -111,7 +113,7 @@ Paste this into Antigravity:
 ag-vario/
 ├── src/
 │   ├── core/       # Core calculations (usage, cost, quota, context breakdown)
-│   ├── main/       # Read-only local data collection & main-process bridge
+│   ├── main/       # Read-only local & SSH remote data collection & main-process bridge
 │   └── renderer/   # Titlebar & composer UI components
 ├── scripts/        # Installer & lossless restore scripts
 ├── test/           # Unit tests (npm test)

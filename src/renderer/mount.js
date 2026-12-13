@@ -756,7 +756,7 @@
     }
 
     const controller = {
-      version: '0.3.0',
+      version: '0.4.0',
       isAlive: () => !disposed && Boolean(topbar?.host?.isConnected),
       dispose,
       refreshNow: () => {

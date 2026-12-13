@@ -3,12 +3,12 @@
 [English](README.md) · **简体中文**
 
 [![macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#快速开始)
-[![Antigravity](https://img.shields.io/badge/Antigravity-v2.35.1-7db8e8.svg)](#快速开始)
+[![Antigravity](https://img.shields.io/badge/Antigravity-v2.39.0-7db8e8.svg)](#快速开始)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13.0-68c28c.svg)](#快速开始)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-blue.svg)](#特点)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-面向 **macOS Antigravity 桌面端**的轻量、只读运行信息观测插件。
+面向 **macOS Antigravity 桌面端**的轻量、只读运行信息观测插件（支持本地与 SSH 远程窗口）。
 
 `vario` 取自滑翔机仪表 *Variometer（升降速度表）*——飞行员余光一扫即可感知高度变化。`ag-vario` 以极低的性能与视觉侵入代价，在 Antigravity 使用过程中即时呈现关键运行信息。
 
@@ -40,6 +40,7 @@
 - **融入原生界面**：毛玻璃风格自动适配 Antigravity 深色与浅色主题，面板收起时零后台渲染开销。
 - **纯只读观测**：所有会话、上下文与用量数据均在本地只读处理，不上传对话或遥测，不改动提示词、模型配置或宿主网络请求。
 - **零第三方依赖**：仅使用 Node.js 原生能力，无需 `npm install`，自带安装与一键无损还原脚本。
+- **支持 SSH 远程窗口**：直接复用 Antigravity 原生 SSH 隧道只读采集远程会话、额度与用量，按主机严格隔离，无需额外 SSH 连接或远程服务端安装。
 
 ---
 
@@ -60,7 +61,7 @@
 
 ## 快速开始
 
-**环境要求**：macOS · Antigravity 2.0 桌面端（已验证版本 `v2.35.1`）· Node.js `>= 22.13.0`（零依赖，无需 `npm install`）
+**环境要求**：macOS · Antigravity 2.0 桌面端（已验证版本 `v2.35.1` 本地、`v2.39.0` 本地 + SSH）· Node.js `>= 22.13.0`（零依赖，无需 `npm install`）
 
 ### 安装
 
@@ -97,6 +98,7 @@ cd ag-vario && npm run hud:restore
 ## 说明
 
 - **隐私与网络**：所有会话、上下文和用量统计均在本地完成，不上传对话或遥测。仅有的外网只读 HTTPS 请求为每日同步 Google（`ai.google.dev`）与 Anthropic（`platform.claude.com`）官方公开定价页（离线自动回退内置费率），以及拉取并缓存宿主返回的 `profilePictureUrl` 头像（失败时回退为姓名首字母）。
+- **SSH 远程窗口**：SSH 窗口直接复用 Antigravity 既有的远程隧道只读查询远程 Language Server，按主机独立隔离账号信息、额度、会话与增量缓存（不与本机 macOS 数据混用），远程服务器无需安装任何组件。
 - **费用与估算**：费用基于公开 API 单价折算（USD），单会话按首次调用的模型计价；上下文 5 类占比为按内容体量估算的参考值。
 - **MCP 分类**：`MCP Tools` 分类已按客户端数据结构实现，但暂未在连接真实 MCP 服务器的环境下验证。
 - **应用签名与还原**：安装会改写 `app.asar` 并使原应用代码签名失效；执行 `npm run hud:restore` 可逐字节无损还原原版 `app.asar` 并恢复官方签名。
@@ -111,7 +113,7 @@ cd ag-vario && npm run hud:restore
 ag-vario/
 ├── src/
 │   ├── core/       # 核心计算（用量、费用、额度、上下文拆分）
-│   ├── main/       # 本地只读数据采集与主进程桥接
+│   ├── main/       # 本地与 SSH 远程只读数据采集与主进程桥接
 │   └── renderer/   # 顶栏与输入栏界面组件
 ├── scripts/        # 安装与无损还原脚本
 ├── test/           # 单元测试（npm test）

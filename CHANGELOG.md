@@ -2,6 +2,19 @@
 
 All notable changes to `ag-vario` are documented in this file.
 
+## [0.4.0] - 2026-12-13 (`Antigravity v2.35.1 (local) · v2.39.0 (local + SSH) · Node >=22.13.0`)
+
+### Added
+- Read-only SSH remote window observability (`Session`, `Context`, `Subagents`, `Quota`, `Today`, and `Usage`) by reusing Antigravity's native `RemoteManager` / `SshConnection.callRemoteLs()` SOCKS5 tunnel — no extra SSH sessions, credentials, or remote server installation required.
+- Fail-closed per-host backend isolation (`local` vs `ssh:<hostId>`) across IPC routing, quota/profile state, session/context/subagent views, and per-host incremental usage caches under `~/Library/Application Support/ag-vario/`.
+- Incremental remote Language Server collector (`src/main/remote-collector.js`) with step/metadata offsets, single-flight sync, connection-epoch invalidation, and rollback cleanup.
+- Comprehensive SSH remote collector, backend isolation, and installer regression test suites.
+
+### Changed
+- Hardened installer backup isolation with version + SHA archive naming, verified-before-backup ordering, and comment-masked SSH bridge anchor matching.
+- Hardened remote avatar fetching with DNS private/loopback IP blocking.
+- Updated `README.md` and `README.zh-CN.md` with SSH remote window documentation and verified baseline versions.
+
 ## [0.3.1] - 2026-11-25 (`Antigravity v2.35.1 · Node >=22.13.0`)
 
 ### Changed
