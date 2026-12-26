@@ -2,6 +2,13 @@
 
 All notable changes to `ag-vario` are documented in this file.
 
+## [0.4.1] - 2026-12-26 (`Antigravity v2.35.1 (local) · v2.39.0 (local + SSH) · v2.43.1 (local) · Node >=22.13.0`)
+
+### Fixed
+- Updated official Gemini pricing sync (`src/core/pricing-sync.js`) to parse AI Studio's new Markdown `{#id}` headings and `Standard` HTML `<table>` layout while preserving legacy Markdoc compatibility, section boundaries, and strict multi-tier/cache validation.
+- Added built-in official pricing, model normalization, enum fallbacks (`1556`/`1557`), and `gemini_main` quota pool matching for **Gemini Helium**, plus dynamic key bridging between `gemini-4-<codename>` and `gemini-<codename>` (with exact dynamic keys taking precedence).
+- Fixed partial pricing sync failures (`sources.gemini` or `sources.claude` failing individually) locking out automatic retries for 24 hours; failed vendors now retry after 6 hours and self-heal on restart.
+
 ## [0.4.0] - 2026-12-13 (`Antigravity v2.35.1 (local) · v2.39.0 (local + SSH) · Node >=22.13.0`)
 
 ### Added
