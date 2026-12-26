@@ -244,3 +244,11 @@ test('quota: computeWeeklyCycleInfo computes lastResetAtMs and Strategy B burn r
   );
   assert.equal(depleted.pace.label, 'Depleted');
 });
+
+test('quota: resolves Helium names and enum fallbacks to gemini_main without catching unrelated names', () => {
+  assert.equal(quota.resolveQuotaPoolKey('Gemini Helium (High)'), 'gemini_main');
+  assert.equal(quota.resolveQuotaPoolKey('Helium (Medium)'), 'gemini_main');
+  assert.equal(quota.resolveQuotaPoolKey({ modelNum: 1556 }), 'gemini_main');
+  assert.equal(quota.resolveQuotaPoolKey({ modelNum: 1557 }), 'gemini_main');
+  assert.notEqual(quota.resolveQuotaPoolKey('custom-helium'), 'gemini_main');
+});

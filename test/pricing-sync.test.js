@@ -158,6 +158,197 @@ test('pricing-sync: parses Gemini Markdown Standard tables with flat, date-trans
   });
 });
 
+test('pricing-sync: parses new AI Studio Markdown + HTML Standard tables including Helium and prompt tiers', () => {
+  const htmlGeminiMd = `
+## Gemini Helium {#gemini-helium}
+
+*[\`gemini-helium\`](/docs/models/gemini-helium)*
+
+Standard
+
+<table>
+<thead>
+<tr>
+<th>Feature</th>
+<th>Free Tier</th>
+<th>Paid Tier, per 1M tokens in USD</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<th>Input price</th>
+<th>Free of charge</th>
+<th>$1.50</th>
+</tr>
+<tr>
+<td>Output price (including thinking tokens)</td>
+<td>Free of charge</td>
+<td>$7.50</td>
+</tr>
+<tr>
+<td>Context caching price</td>
+<td>Free of charge</td>
+<td>$0.075
+Implicit caching only (explicit caching is not supported).</td>
+</tr>
+</tbody>
+</table>
+
+Batch
+
+<table>
+<tbody>
+<tr><th>Input price</th><th>Not available</th><th>$0.75</th></tr>
+<tr><td>Output price</td><td>Not available</td><td>$3.75</td></tr>
+</tbody>
+</table>
+
+## Gemini 3.8 Flash {#gemini-3.8-flash}
+
+Standard
+
+<table>
+<tbody>
+<tr>
+<th>Input price</th>
+<th>Free of charge</th>
+<th>$0.75 through December 31, 2026.
+$1.50 starting January 1, 2027.</th>
+</tr>
+<tr>
+<td>Output price (including thinking tokens)</td>
+<td>Free of charge</td>
+<td>$3.75 through December 31, 2026.
+$7.50 starting January 1, 2027.</td>
+</tr>
+<tr>
+<td>Context caching price</td>
+<td>Free of charge</td>
+<td>$0.075 through December 31, 2026.
+$0.15 starting January 1, 2027.
+$0.50 / 1,000,000 tokens per hour (storage price) through December 31, 2026.</td>
+</tr>
+</tbody>
+</table>
+
+## Gemini 3.1 Pro Preview {#gemini-3.1-pro-preview}
+
+Standard
+
+<table>
+<tbody>
+<tr>
+<th>Input price</th>
+<th>Not available</th>
+<th>$2.00, prompts <= 200k tokens
+$4.00, prompts > 200k tokens</th>
+</tr>
+<tr>
+<td>Output price (including thinking tokens)</td>
+<td>Not available</td>
+<td>$12.00, prompts <= 200k tokens
+$18.00, prompts > 200k</td>
+</tr>
+<tr>
+<td>Context caching price</td>
+<td>Not available</td>
+<td>$0.20, prompts <= 200k tokens
+$0.40, prompts > 200k
+$4.50 / 1,000,000 tokens per hour (storage price)</td>
+</tr>
+</tbody>
+</table>
+
+## Gemini 3.8 Flash TTS {#gemini-3.8-flash-tts}
+
+Standard
+
+<table>
+<tbody>
+<tr><th>Input price</th><th>Not available</th><th>$0.50</th></tr>
+<tr><td>Output price</td><td>Not available</td><td>$9.00</td></tr>
+</tbody>
+</table>
+`;
+
+  const parsed = pricingSync.parseGeminiPricingMarkdown(htmlGeminiMd);
+  assert.equal(parsed['gemini-3.8-flash-tts'], undefined);
+  assert.deepEqual(parsed['gemini-helium'], {
+    displayName: 'Gemini Helium',
+    rules: [{ inputPerMillion: 1.5, outputPerMillion: 7.5, cacheReadPerMillion: 0.075 }]
+  });
+  assert.deepEqual(parsed['gemini-3.8-flash'], {
+    displayName: 'Gemini 3.8 Flash',
+    rules: [
+      { inputPerMillion: 0.75, outputPerMillion: 3.75, cacheReadPerMillion: 0.075, effectiveTo: '2026-12-31' },
+      { inputPerMillion: 1.5, outputPerMillion: 7.5, cacheReadPerMillion: 0.15, effectiveFrom: '2027-01-01' }
+    ]
+  });
+  assert.deepEqual(parsed['gemini-3.1-pro-preview'], {
+    displayName: 'Gemini 3.1 Pro',
+    rules: [
+      { inputPerMillion: 2, outputPerMillion: 12, cacheReadPerMillion: 0.2, maxPromptTokens: 200000 },
+      { inputPerMillion: 4, outputPerMillion: 18, cacheReadPerMillion: 0.4, minPromptTokens: 200001 }
+    ]
+  });
+
+  // Edge cases: inline implicit-caching price, incomplete multi-tier output skipped, no bleed across ID-less H2
+  const edgeMd = `
+## Gemini Inline Cache {#gemini-inline-cache}
+Standard
+<table><tbody>
+<tr><th>Input price</th><th>Free</th><th>$1.50</th></tr>
+<tr><td>Output price</td><td>Free</td><td>$7.50</td></tr>
+<tr><td>Context caching price</td><td>Free</td><td>$0.075 per million tokens ($0.50 storage price) Implicit caching only</td></tr>
+</tbody></table>
+
+## Gemini Broken Input Tier {#gemini-broken-input-tier}
+Standard
+<table><tbody>
+<tr><th>Input price</th><th>Not available</th><th>$2.00, prompts <= 200k tokens</th></tr>
+<tr><td>Output price</td><td>Not available</td><td>$12.00, prompts <= 200k tokens
+$18.00, prompts > 200k tokens</td></tr>
+</tbody></table>
+
+## Gemini Broken Output Tier {#gemini-broken-tier}
+Standard
+<table><tbody>
+<tr><th>Input price</th><th>Not available</th><th>$2.00, prompts <= 200k tokens
+$4.00, prompts > 200k tokens</th></tr>
+<tr><td>Output price</td><td>Not available</td><td>$12.00, prompts <= 200k tokens</td></tr>
+</tbody></table>
+
+## Gemini Mashed Cache Dates {#gemini-mashed-cache}
+Standard
+<table><tbody>
+<tr><th>Input price</th><th>Free</th><th>$0.75 through December 31, 2026.
+$1.50 starting January 1, 2027.</th></tr>
+<tr><td>Output price</td><td>Free</td><td>$3.75 through December 31, 2026.
+$7.50 starting January 1, 2027.</td></tr>
+<tr><td>Context caching price</td><td>Free</td><td>$0.075 through December 31, 2026. $0.15 starting January 1, 2027. $0.50 / 1,000,000 tokens per hour (storage price)</td></tr>
+</tbody></table>
+
+## Gemini Without Table {#gemini-without-table}
+No standard table here.
+
+## Unrelated Heading Without ID
+Standard
+<table><tbody>
+<tr><th>Input price</th><th>Not available</th><th>$9.00</th></tr>
+<tr><td>Output price</td><td>Not available</td><td>$45.00</td></tr>
+</tbody></table>
+`;
+  const edgeParsed = pricingSync.parseGeminiPricingMarkdown(edgeMd);
+  assert.deepEqual(edgeParsed['gemini-inline-cache'], {
+    displayName: 'Gemini Inline Cache',
+    rules: [{ inputPerMillion: 1.5, outputPerMillion: 7.5, cacheReadPerMillion: 0.075 }]
+  });
+  assert.equal(edgeParsed['gemini-broken-input-tier'], undefined);
+  assert.equal(edgeParsed['gemini-broken-tier'], undefined);
+  assert.equal(edgeParsed['gemini-mashed-cache'], undefined);
+  assert.equal(edgeParsed['gemini-without-table'], undefined);
+});
+
 test('pricing-sync: parses Claude Markdown table with footnotes, links, and prompt thresholds', () => {
   const parsed = pricingSync.parseClaudePricingMarkdown(SAMPLE_CLAUDE_MD);
   assert.deepEqual(parsed['claude-mythos-5-2'], {

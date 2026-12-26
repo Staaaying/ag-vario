@@ -380,18 +380,31 @@ function createCollector(options = {}) {
   let pricingState = {
     fetchedAtMs: 0,
     lastAttemptAtMs: 0,
+    sources: { gemini: false, claude: false },
     byVendor: {},
     models: {}
   };
   let pricingRefreshInFlight = null;
 
+  function isPricingSyncComplete(state) {
+    return Boolean(state?.sources?.gemini && state?.sources?.claude);
+  }
+
   try {
     if (fs.existsSync(pricingCachePath)) {
       const cached = JSON.parse(fs.readFileSync(pricingCachePath, 'utf8'));
       if (cached && cached.version === PRICING_CACHE_VERSION && cached.models && typeof cached.models === 'object') {
+        const fetchedAtMs = Number(cached.fetchedAtMs) || 0;
+        const sources =
+          cached.sources && typeof cached.sources === 'object'
+            ? { gemini: Boolean(cached.sources.gemini), claude: Boolean(cached.sources.claude) }
+            : { gemini: true, claude: true };
+        const complete = Boolean(sources.gemini && sources.claude);
         pricingState = {
-          fetchedAtMs: Number(cached.fetchedAtMs) || 0,
-          lastAttemptAtMs: Number(cached.fetchedAtMs) || 0,
+          fetchedAtMs,
+          // On startup after a partial sync failure, allow one immediate retry to heal the missing vendor.
+          lastAttemptAtMs: complete ? fetchedAtMs : 0,
+          sources,
           byVendor: cached.byVendor && typeof cached.byVendor === 'object' ? cached.byVendor : {},
           models: cached.models
         };
@@ -404,7 +417,7 @@ function createCollector(options = {}) {
     if (pricingRefreshInFlight) return pricingRefreshInFlight;
     const nowMs = nowFn();
     if (!force) {
-      if (pricingState.fetchedAtMs > 0 && nowMs - pricingState.fetchedAtMs < pricingTtlMs) {
+      if (isPricingSyncComplete(pricingState) && pricingState.fetchedAtMs > 0 && nowMs - pricingState.fetchedAtMs < pricingTtlMs) {
         return {
           ok: true,
           updated: false,
@@ -463,6 +476,7 @@ function createCollector(options = {}) {
       pricingState = {
         fetchedAtMs: nowMs,
         lastAttemptAtMs: nowMs,
+        sources,
         byVendor: merged.byVendor,
         models: merged.models
       };
@@ -493,7 +507,7 @@ function createCollector(options = {}) {
   function maybeRefreshPricing() {
     if (!pricingSyncEnabled || pricingRefreshInFlight) return;
     const nowMs = nowFn();
-    if (pricingState.fetchedAtMs > 0 && nowMs - pricingState.fetchedAtMs < pricingTtlMs) return;
+    if (isPricingSyncComplete(pricingState) && pricingState.fetchedAtMs > 0 && nowMs - pricingState.fetchedAtMs < pricingTtlMs) return;
     if (pricingState.lastAttemptAtMs > 0 && nowMs - pricingState.lastAttemptAtMs < PRICING_RETRY_MS) return;
     void refreshPricing({ force: false }).catch(() => {});
   }

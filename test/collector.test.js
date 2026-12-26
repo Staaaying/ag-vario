@@ -337,6 +337,89 @@ test('collector: daily official pricing sync caches to stateDir, applies dynamic
     assert.equal(r3.updated, false);
     const stillCached = pricing.calculateCallCost({ inputTokens: 1000000, outputTokens: 0, cacheReadTokens: 0 }, 'Gemini 4 Neon (High)');
     assert.ok(Math.abs(stillCached.costUsd - 3.2) < 1e-9);
+
+    // Partial sync failure (gemini=false, claude=true) retries after 6h in-process and heals on restart
+    const partialDir = path.join(rootTmp, 'state-partial');
+    fs.mkdirSync(partialDir, { recursive: true });
+    let partialNow = Date.parse('2026-12-26T02:00:00Z');
+    let geminiWorks = false;
+    let claudeWorks = true;
+    let partialFetches = 0;
+    const htmlGemMd = `
+## Gemini Helium {#gemini-helium}
+Standard
+<table><tbody>
+<tr><th>Input price</th><th>Free</th><th>$1.60</th></tr>
+<tr><td>Output price</td><td>Free</td><td>$8.00</td></tr>
+<tr><td>Context caching price</td><td>Free</td><td>$0.08</td></tr>
+</tbody></table>
+`;
+    const cPartial = createCollector({
+      dataDir,
+      stateDir: partialDir,
+      nowFn: () => partialNow,
+      fetchTextFn: async (url) => {
+        partialFetches++;
+        if (url.includes('ai.google.dev')) return geminiWorks ? htmlGemMd : 'unparseable';
+        if (!claudeWorks) throw new Error('claude down');
+        return claudeMd;
+      }
+    });
+    const p1 = await cPartial.refreshPricing();
+    assert.equal(p1.ok, true);
+    assert.deepEqual(p1.sources, { gemini: false, claude: true });
+    assert.equal(partialFetches, 2);
+
+    // Within 6h retry window -> throttled instead of pretending fresh for 24h
+    partialNow += 2 * 3600 * 1000;
+    const p2 = await cPartial.refreshPricing();
+    assert.equal(p2.throttled, true);
+    assert.equal(partialFetches, 2);
+
+    // After 6h retry window in the same process -> retries, heals Gemini, and preserves Claude even if Claude fails now
+    partialNow += 5 * 3600 * 1000;
+    geminiWorks = true;
+    claudeWorks = false;
+    const [pSameA, pSameB] = await Promise.all([cPartial.refreshPricing(), cPartial.refreshPricing()]);
+    assert.equal(pSameA, pSameB);
+    assert.equal(pSameA.ok, true);
+    assert.deepEqual(pSameA.sources, { gemini: true, claude: false });
+    assert.equal(partialFetches, 4);
+    // Preserved Claude dynamic rate while adding Gemini Helium
+    assert.equal(
+      pricing.calculateCallCost({ inputTokens: 1000000, outputTokens: 0, cacheReadTokens: 0 }, 'Claude Fable 5.2').priced,
+      true
+    );
+
+    // Fresh collector instance after restart heals the failed Claude vendor immediately even <6h later
+    claudeWorks = true;
+    const cRestarted = createCollector({
+      dataDir,
+      stateDir: partialDir,
+      nowFn: () => partialNow,
+      fetchTextFn: async (url) => {
+        partialFetches++;
+        if (url.includes('ai.google.dev')) return htmlGemMd;
+        return claudeMd;
+      }
+    });
+    const p3 = await cRestarted.refreshPricing();
+    assert.equal(p3.ok, true);
+    assert.equal(p3.updated, true);
+    assert.deepEqual(p3.sources, { gemini: true, claude: true });
+    assert.equal(partialFetches, 6);
+
+    // Once both sources succeed, full 24h TTL is enforced again
+    partialNow += 12 * 3600 * 1000;
+    const p4 = await cRestarted.refreshPricing();
+    assert.equal(p4.cached, true);
+    assert.equal(partialFetches, 6);
+
+    const heliumDyn = pricing.calculateCallCost(
+      { inputTokens: 1000000, outputTokens: 0, cacheReadTokens: 0 },
+      { modelDisplayName: 'Gemini Helium (High)', responseModel: 'gemini-4-helium' }
+    );
+    assert.ok(Math.abs(heliumDyn.costUsd - 1.6) < 1e-9);
   } finally {
     pricing.clearDynamicPricing();
     fs.rmSync(rootTmp, { recursive: true, force: true });

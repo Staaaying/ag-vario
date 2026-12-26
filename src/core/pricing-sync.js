@@ -32,6 +32,13 @@ function parseMonthDayYear(str) {
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
+function stripStoragePriceText(text) {
+  return String(text || '')
+    .replace(/\([^()]*\$\d[^()]*storage\s*price[^()]*\)/gi, '')
+    .replace(/\$\d+(?:\.\d+)?[^\r\n$]*?storage\s*price[^\r\n$]*/gi, '')
+    .trim();
+}
+
 function parseGeminiPriceCell(cellText, { isCacheRow = false } = {}) {
   const lines = String(cellText || '')
     .split(/\r?\n/)
@@ -39,8 +46,10 @@ function parseGeminiPriceCell(cellText, { isCacheRow = false } = {}) {
     .filter(Boolean);
 
   const items = [];
-  for (const line of lines) {
-    if (isCacheRow && /(?:storage\s*price|implicit\s+caching)/i.test(line)) continue;
+  for (const rawLine of lines) {
+    const line = isCacheRow ? stripStoragePriceText(rawLine) : rawLine;
+    if (!line) continue;
+    if (isCacheRow && /implicit\s+caching/i.test(line) && !/\$\d/.test(line)) continue;
     if (/^(?:not available|free\b)/i.test(line)) continue;
 
     const throughMatch = line.match(/\$(\d+(?:\.\d+)?)\s+through\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})/i);
@@ -104,15 +113,62 @@ function parseGeminiTableRows(tableBlock) {
   return rows;
 }
 
+function cleanHtmlCell(html) {
+  return String(html || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>\s*<p\b[^>]*>/gi, '\n')
+    .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
+}
+
+function parseGeminiHtmlTableRows(tableHtml) {
+  const rows = [];
+  const trRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let tr;
+  while ((tr = trRe.exec(String(tableHtml || ''))) !== null) {
+    const cells = [];
+    const cellRe = /<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi;
+    let cell;
+    while ((cell = cellRe.exec(tr[1])) !== null) {
+      cells.push(cleanHtmlCell(cell[1]));
+    }
+    if (cells.length >= 2) rows.push(cells);
+  }
+  return rows;
+}
+
+function extractGeminiStandardRows(section) {
+  const stdTabMatch = section.match(/\{%\s*tab\s+title="Standard"\s*%\}([\s\S]*?)\{%\s*\/tab\s*%\}/i);
+  if (stdTabMatch) {
+    const tableMatch = stdTabMatch[1].match(/\{%\s*table\s*%\}([\s\S]*?)\{%\s*\/table\s*%\}/i);
+    if (tableMatch) return parseGeminiTableRows(tableMatch[1]);
+  }
+
+  const htmlTableMatch = section.match(
+    /(?:^|\n)(?:#{1,6}\s+)?(?:\*\*)?Standard(?:\*\*)?[ \t]*\r?\n\s*<table\b[^>]*>([\s\S]*?)<\/table>/i
+  );
+  if (htmlTableMatch) {
+    return parseGeminiHtmlTableRows(htmlTableMatch[1]);
+  }
+
+  return null;
+}
+
 function parseGeminiPricingMarkdown(mdText) {
   if (!mdText || typeof mdText !== 'string') return {};
-  const headingRe = /^##\s+(.+?)\s*\{%\s*id="([^"]+)"\s*%\}/gm;
+  const headingRe = /^##\s+(.+?)\s*(?:\{#([^}\s]+)\}|\{%\s*id="([^"]+)"\s*%\})/gm;
   const headings = [];
   let m;
   while ((m = headingRe.exec(mdText)) !== null) {
     headings.push({
       title: m[1].trim(),
-      id: m[2].trim().toLowerCase(),
+      id: (m[2] || m[3] || '').trim().toLowerCase(),
       start: m.index
     });
   }
@@ -125,14 +181,11 @@ function parseGeminiPricingMarkdown(mdText) {
       continue;
     }
 
-    const end = i + 1 < headings.length ? headings[i + 1].start : mdText.length;
+    const nextH2Offset = mdText.slice(h.start + 3).search(/\r?\n##\s+/);
+    const end = nextH2Offset === -1 ? mdText.length : h.start + 3 + nextH2Offset;
     const section = mdText.slice(h.start, end);
-    const stdTabMatch = section.match(/\{%\s*tab\s+title="Standard"\s*%\}([\s\S]*?)\{%\s*\/tab\s*%\}/i);
-    if (!stdTabMatch) continue;
-    const tableMatch = stdTabMatch[1].match(/\{%\s*table\s*%\}([\s\S]*?)\{%\s*\/table\s*%\}/i);
-    if (!tableMatch) continue;
-
-    const rows = parseGeminiTableRows(tableMatch[1]);
+    const rows = extractGeminiStandardRows(section);
+    if (!rows || rows.length === 0) continue;
     let inputCell = '';
     let outputCell = '';
     let cacheCell = '';
@@ -149,16 +202,37 @@ function parseGeminiPricingMarkdown(mdText) {
     const outputItems = parseGeminiPriceCell(outputCell);
     const cacheItems = parseGeminiPriceCell(cacheCell, { isCacheRow: true });
     if (!inputItems.length || !outputItems.length) continue;
+    // Refuse to emit a $0 cache rate when the cache cell declares a non-storage USD price we could not parse.
+    if (cacheCell && cacheItems.length === 0 && /\$\d/.test(stripStoragePriceText(cacheCell))) {
+      continue;
+    }
+
+    const inputTierKeys = new Set(inputItems.map((x) => x.tierKey));
+    const hasUnmatchedOutput = outputItems.some(
+      (o) => !inputTierKeys.has(o.tierKey) && !(outputItems.length === 1 && o.tierKey === 'flat')
+    );
+    const hasUnmatchedCache = cacheItems.some(
+      (c) => !inputTierKeys.has(c.tierKey) && !(cacheItems.length === 1 && c.tierKey === 'flat')
+    );
+    if (hasUnmatchedOutput || hasUnmatchedCache) continue;
 
     const rules = [];
+    let tierMismatch = false;
     for (const inp of inputItems) {
       const outItem =
         outputItems.find((o) => o.tierKey === inp.tierKey) ||
-        (outputItems.length === 1 ? outputItems[0] : null);
-      if (!outItem) continue;
+        (outputItems.length === 1 && outputItems[0].tierKey === 'flat' ? outputItems[0] : null);
+      if (!outItem) {
+        tierMismatch = true;
+        break;
+      }
       const cacheItem =
         cacheItems.find((c) => c.tierKey === inp.tierKey) ||
-        (cacheItems.length === 1 ? cacheItems[0] : null);
+        (cacheItems.length === 1 && cacheItems[0].tierKey === 'flat' ? cacheItems[0] : null);
+      if (cacheItems.length > 0 && !cacheItem) {
+        tierMismatch = true;
+        break;
+      }
 
       const rule = {
         inputPerMillion: inp.price,
@@ -171,6 +245,7 @@ function parseGeminiPricingMarkdown(mdText) {
       if (inp.minPromptTokens !== undefined) rule.minPromptTokens = inp.minPromptTokens;
       rules.push(rule);
     }
+    if (tierMismatch) continue;
 
     const validated = validatePricingRules(rules);
     if (!validated) continue;

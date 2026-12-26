@@ -8,7 +8,9 @@
  * (Copyright (c) 2026 Antigravity Context Viewer Contributors, MIT License).
  */
 
-const { resolveModelIdentity } = require('./pricing');
+const { resolveModelIdentity, MODEL_ENUM_FALLBACK } = require('./pricing');
+
+const HELIUM_TOKEN_RE = /(?:^|[\s(])(?:gemini[-_ ]+(?:4[-_ ]+)?)?helium(?=$|[\s)])/;
 
 const POOL_TITLES = {
   gemini_main: 'Gemini Models',
@@ -140,6 +142,7 @@ function resolveQuotaPoolKey(input) {
           input.modelId,
           input.modelOrAlias?.model,
           typeof input.model === 'string' ? input.model : '',
+          Number.isFinite(Number(input.modelNum)) ? MODEL_ENUM_FALLBACK[Number(input.modelNum)] : '',
           input.description
         ]
           .filter(Boolean)
@@ -156,7 +159,7 @@ function resolveQuotaPoolKey(input) {
   if (s.includes('argon') || /\bm668\b|\bm681\b|\bgemini-pro-orchestrator\b/.test(s)) {
     return 'gemini_argon';
   }
-  if (s.includes('neon') || s.includes('hydrogen') || s.includes('flash') || s.includes('gemini')) {
+  if (s.includes('neon') || HELIUM_TOKEN_RE.test(s) || s.includes('hydrogen') || s.includes('flash') || s.includes('gemini')) {
     return 'gemini_main';
   }
   return `group_${s.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'other'}`;
@@ -284,7 +287,7 @@ function resolveSummaryGroupMeta(group) {
   }
   const mentionsArgon = hints.includes('argon') || /\bm668\b|\bm681\b/.test(hints);
   const mentionsCarbon = hints.includes('carbon') || /\bm667\b|\bm670\b/.test(hints);
-  const mentionsMainGemini = hints.includes('hydrogen') || hints.includes('neon') || hints.includes('flash');
+  const mentionsMainGemini = hints.includes('hydrogen') || HELIUM_TOKEN_RE.test(hints) || hints.includes('neon') || hints.includes('flash');
 
   if (mentionsArgon && !mentionsMainGemini && !mentionsCarbon) {
     return { poolKey: 'gemini_argon', title: POOL_TITLES.gemini_argon };

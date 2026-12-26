@@ -44,6 +44,9 @@ const PRICING_TABLE = {
   ],
   'gemini-4-neon': [
     { inputPerMillion: 3.00, outputPerMillion: 15.00, cacheReadPerMillion: 0.15 }
+  ],
+  'gemini-helium': [
+    { inputPerMillion: 1.50, outputPerMillion: 7.50, cacheReadPerMillion: 0.075 }
   ]
 };
 
@@ -118,15 +121,33 @@ function clearDynamicPricing() {
   dynamicDisplayNames.clear();
 }
 
+function resolveDynamicKey(key) {
+  if (!key) return null;
+  if (dynamicPricing.has(key)) return key;
+  if (key.startsWith('gemini-4-')) {
+    const unversioned = `gemini-${key.slice('gemini-4-'.length)}`;
+    if (dynamicPricing.has(unversioned)) return unversioned;
+  } else if (/^gemini-[a-z]/.test(key)) {
+    const v4 = `gemini-4-${key.slice('gemini-'.length)}`;
+    if (dynamicPricing.has(v4)) return v4;
+  }
+  return null;
+}
+
 function hasPricingKey(key) {
-  return Boolean(key && (dynamicPricing.has(key) || Object.prototype.hasOwnProperty.call(PRICING_TABLE, key)));
+  return Boolean(key && (resolveDynamicKey(key) || Object.prototype.hasOwnProperty.call(PRICING_TABLE, key)));
 }
 
 function getEffectivePricingTable() {
-  return {
-    ...PRICING_TABLE,
-    ...Object.fromEntries(dynamicPricing.entries())
-  };
+  const effective = {};
+  for (const [key, rules] of Object.entries(PRICING_TABLE)) {
+    const dynKey = resolveDynamicKey(key);
+    effective[key] = dynKey ? dynamicPricing.get(dynKey) : rules;
+  }
+  for (const [key, rules] of dynamicPricing.entries()) {
+    effective[key] = rules;
+  }
+  return effective;
 }
 
 const FAMILY_DISPLAY_NAMES = {
@@ -134,6 +155,7 @@ const FAMILY_DISPLAY_NAMES = {
   'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-argon': 'Gemini 4 Argon',
   'gemini-4-neon': 'Gemini 4 Neon',
+  'gemini-helium': 'Gemini Helium',
   'gemini-3.8-flash': 'Gemini 3.8 Flash',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
   'gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
@@ -157,6 +179,8 @@ const MODEL_ENUM_FALLBACK = {
   1533: 'Gemini 4 Neon (Medium)',
   1534: 'Gemini 4 Neon (Low)',
   1535: 'Gemini 4 Neon (XHigh)',
+  1556: 'Gemini Helium (High)',
+  1557: 'Gemini Helium (Medium)',
   1667: 'Orchestrator (Carbon)'
 };
 
@@ -191,6 +215,15 @@ function matchModelFamily(raw) {
   if (!s) return null;
 
   if (s.includes('4-neon') || s.includes('4 neon') || s.includes('neon')) return 'gemini-4-neon';
+  const cleanedHelium = stripEffortSuffix(s)
+    .replace(/\s+(?:extra\s*high|xhigh|minimal|medium|high|low|max)\s*$/i, '')
+    .trim();
+  if (
+    /^(?:gemini[-_ ]+(?:4[-_ ]+)?)?helium$/.test(cleanedHelium) ||
+    /^orchestrator[-_ ]+\(?helium\)?$/.test(cleanedHelium)
+  ) {
+    return 'gemini-helium';
+  }
   if (s.includes('4-hydrogen') || s.includes('4 hydrogen') || s.includes('hydrogen') || /\bm669\b/.test(s)) {
     return 'gemini-4-hydrogen';
   }
@@ -235,10 +268,12 @@ function resolveModelIdentity(input) {
   }
 
   let candidates = [];
+  let exactDynamicCandidates = [];
   let rawName = '';
   if (typeof input === 'string') {
     rawName = input.trim();
     candidates = [rawName];
+    exactDynamicCandidates = [rawName];
   } else if (typeof input === 'object') {
     const cm = input.chatModel || input;
     const enumFallback = Number.isFinite(Number(cm.modelNum)) ? MODEL_ENUM_FALLBACK[Number(cm.modelNum)] : '';
@@ -254,6 +289,19 @@ function resolveModelIdentity(input) {
     ]
       .filter((v) => typeof v === 'string' && v.trim().length > 0)
       .map((v) => v.trim());
+    // Prefer exact technical model IDs before display labels when both exist in dynamicPricing.
+    exactDynamicCandidates = [
+      cm.responseModel,
+      typeof cm.model === 'string' ? cm.model : '',
+      cm.modelOrAlias?.model,
+      cm.modelId,
+      cm.modelDisplayName,
+      cm.label,
+      cm.modelEnum,
+      enumFallback
+    ]
+      .filter((v) => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim());
     rawName = candidates[0] || '';
   }
 
@@ -263,14 +311,8 @@ function resolveModelIdentity(input) {
     if (effort) break;
   }
 
-  let matchedKey = null;
-  for (const c of candidates) {
-    matchedKey = matchModelFamily(c);
-    if (matchedKey) break;
-  }
-
-  if (!matchedKey && dynamicPricing.size > 0) {
-    for (const c of candidates) {
+  function findDynamicMatch(list, { allowAlias }) {
+    for (const c of list) {
       const cleaned = stripEffortSuffix(c);
       const variants = [cleaned];
       const orchMatch = cleaned.match(/^orchestrator\s*(?:\(([^)]+)\)|(.+))$/i);
@@ -278,23 +320,31 @@ function resolveModelIdentity(input) {
       for (const v of variants) {
         const dotSlug = v.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '');
         const dashSlug = dotSlug.replace(/\./g, '-');
-        if (dotSlug && dynamicPricing.has(dotSlug)) {
-          matchedKey = dotSlug;
-          break;
-        }
-        if (dashSlug && dynamicPricing.has(dashSlug)) {
-          matchedKey = dashSlug;
-          break;
-        }
+        const dotHit = allowAlias ? resolveDynamicKey(dotSlug) : (dotSlug && dynamicPricing.has(dotSlug) ? dotSlug : null);
+        if (dotHit) return dotHit;
+        const dashHit = allowAlias ? resolveDynamicKey(dashSlug) : (dashSlug && dynamicPricing.has(dashSlug) ? dashSlug : null);
+        if (dashHit) return dashHit;
       }
+    }
+    return null;
+  }
+
+  let matchedKey = dynamicPricing.size > 0 ? findDynamicMatch(exactDynamicCandidates, { allowAlias: false }) : null;
+  if (!matchedKey) {
+    for (const c of candidates) {
+      matchedKey = matchModelFamily(c);
       if (matchedKey) break;
     }
   }
+  if (!matchedKey && dynamicPricing.size > 0) {
+    matchedKey = findDynamicMatch(candidates, { allowAlias: true });
+  }
 
   if (matchedKey) {
-    const pricingKey = hasPricingKey(matchedKey) ? matchedKey : null;
+    const dynKey = resolveDynamicKey(matchedKey);
+    const pricingKey = dynKey || (Object.prototype.hasOwnProperty.call(PRICING_TABLE, matchedKey) ? matchedKey : null);
     const displayName =
-      dynamicDisplayNames.get(matchedKey) ||
+      (dynKey ? dynamicDisplayNames.get(dynKey) : null) ||
       FAMILY_DISPLAY_NAMES[matchedKey] ||
       stripEffortSuffix(rawName) ||
       matchedKey;
@@ -329,7 +379,8 @@ function resolveModelIdentity(input) {
 
 function getPriceRule(pricingKey, { dateKey = null, promptTokens = 0 } = {}) {
   if (!hasPricingKey(pricingKey)) return null;
-  const rules = dynamicPricing.get(pricingKey) || PRICING_TABLE[pricingKey];
+  const dynKey = resolveDynamicKey(pricingKey);
+  const rules = (dynKey ? dynamicPricing.get(dynKey) : null) || PRICING_TABLE[pricingKey];
   const prompt = Math.max(0, Number(promptTokens) || 0);
 
   let dateFiltered = rules;

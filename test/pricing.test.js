@@ -62,6 +62,32 @@ test('pricing: resolves priced models including Neon, Orchestrator Carbon/Argon,
   assert.equal(noEffort.effort, null);
   assert.equal(noEffort.displayNameWithEffort, 'Gemini 4 Neon');
 
+  // Gemini Helium: Antigravity emits responseModel='gemini-4-helium' and modelNum 1556/1557
+  const helium = pricing.resolveModelIdentity({
+    modelDisplayName: 'Gemini Helium (High)',
+    responseModel: 'gemini-4-helium',
+    modelNum: 1556
+  });
+  assert.equal(helium.modelKey, 'gemini-helium');
+  assert.equal(helium.displayName, 'Gemini Helium');
+  assert.equal(helium.effort, 'high');
+  assert.equal(helium.displayNameWithEffort, 'Gemini Helium (high)');
+  assert.equal(helium.pricingKey, 'gemini-helium');
+  assert.equal(helium.isPriced, true);
+
+  const heliumRespOnly = pricing.resolveModelIdentity({ responseModel: 'gemini-4-helium' });
+  assert.equal(heliumRespOnly.modelKey, 'gemini-helium');
+  assert.equal(heliumRespOnly.isPriced, true);
+
+  const heliumEnumOnly = pricing.resolveModelIdentity({ modelNum: 1557 });
+  assert.equal(heliumEnumOnly.modelKey, 'gemini-helium');
+  assert.equal(heliumEnumOnly.displayNameWithEffort, 'Gemini Helium (medium)');
+  assert.equal(heliumEnumOnly.isPriced, true);
+
+  // Derivative/unrelated names containing "helium" must stay Unpriced
+  assert.equal(pricing.resolveModelIdentity('gemini-helium-tts').isPriced, false);
+  assert.equal(pricing.resolveModelIdentity('custom-helium').isPriced, false);
+
   const customUnknown = pricing.resolveModelIdentity({
     modelDisplayName: 'Custom Unknown Model (High)'
   });
@@ -99,6 +125,14 @@ test('pricing: calculates USD accurately across date transitions, Neon, and prom
   assert.equal(neonCost.priced, true);
   // 0.1*3.0 + 1.0*0.15 + 0.05*15.0 = 0.3 + 0.15 + 0.75 = 1.20
   assert.ok(Math.abs(neonCost.costUsd - 1.2) < 1e-9);
+
+  const heliumCost = pricing.calculateCallCost(usage, {
+    modelDisplayName: 'Gemini Helium (High)',
+    responseModel: 'gemini-4-helium'
+  });
+  assert.equal(heliumCost.priced, true);
+  // 0.1*1.5 + 1.0*0.075 + 0.05*7.5 = 0.15 + 0.075 + 0.375 = 0.60
+  assert.ok(Math.abs(heliumCost.costUsd - 0.6) < 1e-9);
 
   const unknownCost = pricing.calculateCallCost(usage, 'Custom Unknown Model (High)');
   assert.equal(unknownCost.priced, false);
@@ -167,6 +201,62 @@ test('pricing: setDynamicPricing overrides existing rates, adds new models, and 
 
     const bad = pricing.resolveModelIdentity('bad-model');
     assert.equal(bad.isPriced, false);
+
+    // Dynamic cross-matching between gemini-4-<codename> and gemini-<codename>
+    pricing.setDynamicPricing({
+      'gemini-xenon': {
+        displayName: 'Gemini Xenon',
+        rules: [{ inputPerMillion: 2.5, outputPerMillion: 12.5, cacheReadPerMillion: 0.125 }]
+      },
+      'gemini-4-helium': {
+        displayName: 'Gemini Helium',
+        rules: [{ inputPerMillion: 1.8, outputPerMillion: 9.0, cacheReadPerMillion: 0.09 }]
+      }
+    });
+    const xenon = pricing.resolveModelIdentity({ responseModel: 'gemini-4-xenon' });
+    assert.equal(xenon.modelKey, 'gemini-xenon');
+    assert.equal(xenon.isPriced, true);
+    const xenonCost = pricing.calculateCallCost(
+      { inputTokens: 1000000, cacheReadTokens: 0, outputTokens: 0 },
+      { responseModel: 'gemini-4-xenon' }
+    );
+    assert.ok(Math.abs(xenonCost.costUsd - 2.5) < 1e-9);
+
+    const heliumDyn = pricing.calculateCallCost(
+      { inputTokens: 1000000, cacheReadTokens: 0, outputTokens: 0 },
+      'Gemini Helium (High)'
+    );
+    assert.ok(Math.abs(heliumDyn.costUsd - 1.8) < 1e-9);
+    // getEffectivePricingTable stays consistent with alias-resolved getPriceRule
+    const eff = pricing.getEffectivePricingTable();
+    assert.equal(eff['gemini-helium'][0].inputPerMillion, 1.8);
+    assert.equal(eff['gemini-4-helium'][0].inputPerMillion, 1.8);
+
+    // Exact dynamic key takes priority over alias when both keys exist
+    pricing.setDynamicPricing({
+      'gemini-helium': {
+        displayName: 'Gemini Helium',
+        rules: [{ inputPerMillion: 1.6, outputPerMillion: 8.0, cacheReadPerMillion: 0.08 }]
+      },
+      'gemini-4-helium': {
+        displayName: 'Gemini 4 Helium',
+        rules: [{ inputPerMillion: 1.8, outputPerMillion: 9.0, cacheReadPerMillion: 0.09 }]
+      }
+    });
+    const exact4 = pricing.resolveModelIdentity({ responseModel: 'gemini-4-helium' });
+    assert.equal(exact4.pricingKey, 'gemini-4-helium');
+    assert.equal(exact4.displayName, 'Gemini 4 Helium');
+    const exact4Cost = pricing.calculateCallCost(
+      { inputTokens: 1000000, cacheReadTokens: 0, outputTokens: 0 },
+      { responseModel: 'gemini-4-helium' }
+    );
+    assert.ok(Math.abs(exact4Cost.costUsd - 1.8) < 1e-9);
+
+    const exactBase = pricing.calculateCallCost(
+      { inputTokens: 1000000, cacheReadTokens: 0, outputTokens: 0 },
+      'Gemini Helium (High)'
+    );
+    assert.ok(Math.abs(exactBase.costUsd - 1.6) < 1e-9);
   } finally {
     pricing.clearDynamicPricing();
   }
